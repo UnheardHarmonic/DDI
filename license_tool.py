@@ -49,6 +49,50 @@ from ddi_framework import LICENSE_FILE_NAME
 from ddi_framework import build_runtime_identity
 
 
+# 定义运行时根目录解析函数。
+def resolve_runtime_root():
+
+    """
+    解析工具运行时的文件根目录。
+
+    打包环境返回可执行文件所在目录，源码环境返回项目根目录。
+
+    :return: 运行时根目录。
+    :rtype: pathlib.Path
+    """
+
+    # 判断当前处于 PyInstaller 打包环境。
+    if getattr(sys, "frozen", False):
+
+        # 返回可执行文件所在目录。
+        return Path(sys.executable).resolve().parent
+
+    # 返回源码环境的项目根目录。
+    return PROJECT_ROOT
+
+
+# 定义打包内嵌资源目录解析函数。
+def resolve_bundled_resource_root():
+
+    """
+    解析打包环境内嵌资源的解压目录。
+
+    源码环境返回空路径对象。
+
+    :return: 内嵌资源解压目录。
+    :rtype: pathlib.Path
+    """
+
+    # 判断当前处于 PyInstaller 打包环境。
+    if getattr(sys, "frozen", False):
+
+        # 返回内嵌资源解压目录。
+        return Path(getattr(sys, "_MEIPASS", ""))
+
+    # 返回空路径对象。
+    return Path("")
+
+
 # 定义配置目录名称。
 LICENSE_CONFIG_DIR_NAME = "config"
 
@@ -76,7 +120,7 @@ def resolve_default_runtime_license_path():
     """
 
     # 返回配置目录下的默认授权文件路径。
-    return PROJECT_ROOT / LICENSE_CONFIG_DIR_NAME / LICENSE_FILE_NAME
+    return resolve_runtime_root() / LICENSE_CONFIG_DIR_NAME / LICENSE_FILE_NAME
 
 
 # 定义交互式授权输出路径解析函数。
@@ -95,7 +139,7 @@ def resolve_interactive_license_output_path(use_current_machine):
     target_dir_name = SELF_LICENSE_OUTPUT_DIR_NAME if use_current_machine else COLLEAGUE_LICENSE_OUTPUT_DIR_NAME
 
     # 返回授权目标目录下的默认授权文件路径。
-    return PROJECT_ROOT / LICENSE_CONFIG_DIR_NAME / LICENSE_OUTPUT_DIR_NAME / target_dir_name / LICENSE_FILE_NAME
+    return resolve_runtime_root() / LICENSE_CONFIG_DIR_NAME / LICENSE_OUTPUT_DIR_NAME / target_dir_name / LICENSE_FILE_NAME
 
 
 # 定义参数解析器构建函数。
@@ -621,6 +665,8 @@ def read_default_private_key_path():
 
     # 初始化候选私钥路径列表。
     candidate_paths = [
+        resolve_bundled_resource_root() / "ddi_license_private_key.pem",
+        resolve_runtime_root() / "ddi_license_private_key.pem",
         Path.home() / "ddi_license_private_key.pem",
         Path.home() / "Documents" / "Codex" / "ddi_license_private_key.pem",
         Path.home() / "Documents" / "Codex" / "2026-06-01" / "100-d-pycharmprojects-pythonproject-codex-ddi" / "outputs" / "ddi_license_private_key.pem",
@@ -796,6 +842,12 @@ def main():
 
         # 返回成功退出码。
         return 0
+
+    # 判断私钥路径是否为空。
+    if not args.private_key:
+
+        # 读取默认候选私钥路径完成兜底。
+        args.private_key = read_default_private_key_path()
 
     # 判断私钥路径是否为空。
     if not args.private_key:
