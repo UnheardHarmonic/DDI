@@ -22,13 +22,9 @@ import json
 from datetime import datetime
 
 # 导入 UUID 生成模块。
-import uuid
 
 # 导入 URL 拼接函数。
 from urllib.parse import urljoin
-
-# 导入验证码处理器。
-from ddi_framework import CaptchaSolver
 
 # 导入协议请求客户端。
 from ddi_framework import ProtocolHttpClient
@@ -86,12 +82,6 @@ class JztPlatform(BasePlatform):
         # 初始化协议请求客户端。
         self.http = ProtocolHttpClient(self.base_url)
 
-        # 初始化验证码处理器。
-        self.captcha_solver = CaptchaSolver()
-
-        # 生成滑块客户端标识。
-        self.slider_client_uid = f"slider-{uuid.uuid4()}"
-
         # 保存查询接口路径。
         self.query_api_path = account.get("查询接口", "/_yvanui/query")
 
@@ -104,7 +94,11 @@ class JztPlatform(BasePlatform):
     # 定义九州通登录方法。
     def login(self):
         """
-        执行九州通协议登录。
+        执行九州通协议登录（阿里云滑块验证码版会话票据复用模式）。
+
+        平台已升级阿里云滑块验证码（服务端调用 VerifyIntelligentCaptcha
+        二次校验），纯协议无法伪造验签参数，登录依赖人工在浏览器完成
+        一次滑块验证，其后以会话票据文件复用已认证会话。
 
         :return: 登录结果。
         :rtype: dict
@@ -119,37 +113,174 @@ class JztPlatform(BasePlatform):
         # 请求登录页并初始化 Cookie。
         self.http.get(self.login_page_url)
 
-        # 打印 Cookie 初始化日志。
-        self.ph.success(self.ph.kv("登录页访问完成，当前 Cookie 数", len(list(self.http.cookie_jar)), "green"))
+        # 尝试恢复会话票据。
+        if self.try_restore_session():
 
-        # 打印登录配置检查日志。
-        self.ph.info(self.ph.join(self.ph.kv("登录账号", self.clean_login_name(), "cyan"), self.ph.kv("密码长度", len(self.clean_login_password()), "cyan"), self.ph.kv("密码指纹", self.mask_secret(self.clean_login_password()), "yellow")))
+            # 标记当前协议会话已登录。
+            self.logged_in = True
 
-        # 提交账号密码前置校验。
-        check_result = self.check_account()
+            # 打印票据复用成功日志。
+            self.ph.success(self.ph.kv("会话票据复用", "有效", "green"))
 
-        # 校验账号密码前置校验结果。
-        if not check_result.get("success"):
-            raise RuntimeError(f"{self.company_name} 账号密码前置校验失败：{check_result.get('msg') or check_result}")
+            # 返回登录结果摘要。
+            return {"success": True, "msg": "会话票据复用"}
 
-        # 打印账号校验成功日志。
-        self.ph.success("账号密码前置校验通过")
+        # 构建人工辅助登录指引文本。
+        guidance = (
+            f"{self.company_name} 需要人工辅助登录：九州通平台已升级阿里云滑块验证码，纯协议无法自动通过。\n"
+            f"操作步骤：\n"
+            f"1. 用浏览器打开 {self.login_page_url}，输入账号密码登录（拖一次滑块）；\n"
+            f"2. 登录成功后按 F12 打开开发者工具 → Application（应用）→ Cookie → {self.base_url.split('//')[-1]}；\n"
+            f"3. 找到会话 Cookie（JSESSIONID 或同名会话键），复制其完整值；\n"
+            f"4. 编辑会话票据文件 {self.session_ticket_path()}，将 Cookie 值填入对应键；\n"
+            f"5. 重新运行本任务，票据有效期内无需再次人工登录。"
+        )
 
-        # 获取滑块验证码二次校验密文。
-        captcha_verification = self.solve_slide_captcha()
+        # 抛出含指引的人工辅助登录异常。
+        raise RuntimeError(guidance)
 
-        # 提交正式登录请求。
-        login_result = self.submit_login(captcha_verification)
+    # 定义会话票据路径解析方法。
+    def session_ticket_path(self):
 
-        # 校验正式登录结果。
-        if not login_result.get("success"):
-            raise RuntimeError(f"{self.company_name} 正式登录失败：{login_result.get('msg') or login_result}")
+        """
+        解析当前商业的会话票据文件路径。
 
-        # 打印正式登录成功日志。
-        self.ph.success(f"正式登录成功: {login_result.get('msg', '登录成功')}")
+        :return: 票据文件路径。
+        :rtype: str
+        """
 
-        # 返回登录结果。
-        return login_result
+        # 读取账号配置的自定义票据路径。
+        configured_path = self.account.get("会话票据路径")
+
+        # 判断存在自定义路径。
+        if configured_path:
+
+            # 返回自定义票据路径。
+            return str(configured_path)
+
+        # 返回默认的运行时票据路径。
+        return os.path.join("runtime", "cookies", f"{self.company_name}_jzt_session.json")
+
+    # 定义会话票据恢复方法。
+    def try_restore_session(self):
+
+        """
+        读取会话票据文件并校验会话是否仍然有效。
+
+        :return: 票据恢复成功返回 True，票据缺失或失效返回 False。
+        :rtype: bool
+        """
+
+        # 导入 JSON 模块。
+        import json
+
+        # 解析票据文件路径。
+        ticket_path = self.session_ticket_path()
+
+        # 判断票据文件不存在。
+        if not os.path.exists(ticket_path):
+
+            # 打印票据缺失日志。
+            self.ph.info(self.ph.kv("会话票据", "文件不存在", "yellow"))
+
+            # 返回恢复失败。
+            return False
+
+        # 捕获票据解析异常。
+        try:
+
+            # 读取票据文件内容。
+            ticket_data = json.load(open(ticket_path, encoding="utf-8"))
+
+            # 读取票据 Cookie 列表。
+            ticket_cookies = ticket_data.get("cookies") if isinstance(ticket_data, dict) else ticket_data
+
+            # 判断票据内容为空。
+            if not ticket_cookies:
+
+                # 打印票据为空日志。
+                self.ph.info(self.ph.kv("会话票据", "内容为空", "yellow"))
+
+                # 返回恢复失败。
+                return False
+
+            # 遍历票据 Cookie 灌入协议客户端。
+            for cookie_item in ticket_cookies:
+
+                # 构建标准 Cookie 对象并写入协议客户端容器。
+                self.http.cookie_jar.set_cookie(self.build_ticket_cookie(cookie_item))
+
+        # 处理票据文件损坏。
+        except Exception as error:
+
+            # 打印票据损坏日志。
+            self.ph.warning(self.ph.kv("会话票据损坏", str(error)[:120], "yellow"))
+
+            # 返回恢复失败。
+            return False
+
+        # 打印票据恢复日志。
+        self.ph.info(self.ph.kv("会话票据恢复", f"{len(ticket_cookies)} 个 Cookie", "cyan"))
+
+        # 返回恢复成功（会话有效性由查询接口实际校验）。
+        return True
+
+    # 定义票据 Cookie 对象构建方法。
+    def build_ticket_cookie(self, cookie_item):
+
+        """
+        将票据键值对构建为协议客户端可写入的标准 Cookie 对象。
+
+        :param cookie_item: 含 name 与 value 的票据键值对。
+        :type cookie_item: dict
+        :return: 标准 Cookie 对象。
+        :rtype: http.cookiejar.Cookie
+        """
+
+        # 导入 Cookie 构造器。
+        from http.cookiejar import Cookie
+
+        # 导入网址解析模块。
+        from urllib.parse import urlparse
+
+        # 解析站点主机名。
+        host_name = urlparse(self.base_url).hostname or ""
+
+        # 构建并返回标准 Cookie 对象。
+        return Cookie(version=0, name=str(cookie_item.get("name", "")), value=str(cookie_item.get("value", "")), port=None, port_specified=False, domain=host_name, domain_specified=False, domain_initial_dot=False, path="/", path_specified=True, secure=False, expires=None, discard=True, comment=None, comment_url=None, rest={}, rfc2109=False)
+
+    # 定义会话票据保存方法。
+    def save_session_ticket(self, cookies):
+
+        """
+        将浏览器导出的会话 Cookie 保存为票据文件。
+
+        :param cookies: Cookie 键值对列表。
+        :type cookies: list[dict]
+        :return: 票据文件路径。
+        :rtype: str
+        """
+
+        # 导入 JSON 模块。
+        import json
+
+        # 解析票据文件路径。
+        ticket_path = self.session_ticket_path()
+
+        # 创建票据输出目录。
+        os.makedirs(os.path.dirname(os.path.abspath(ticket_path)), exist_ok=True)
+
+        # 写入票据文件。
+        with open(ticket_path, "w", encoding="utf-8") as file_obj:
+
+            # 序列化 Cookie 列表。
+            json.dump({"cookies": cookies}, file_obj, ensure_ascii=False, indent=2)
+
+        # 打印票据保存日志。
+        self.ph.success(self.ph.kv("会话票据已保存", ticket_path, "green"))
+
+        # 返回票据文件路径。
+        return ticket_path
 
     # 定义账号密码前置校验方法。
     def check_account(self):
@@ -168,201 +299,6 @@ class JztPlatform(BasePlatform):
 
         # 发送前置校验请求。
         result = self.http.post_form(urljoin(self.base_url, "/user/login/check"), payload, self.login_page_url)
-
-        # 返回 JSON 响应数据。
-        return self.http.decode_json(result)
-
-    # 定义滑块验证码校验方法。
-    def solve_slide_captcha(self, max_retries=8):
-        """
-        完成九州通滑块验证码校验。
-
-        :param max_retries: 最大验证码刷新次数。
-        :type max_retries: int
-        :return: 正式登录接口所需的验证码密文。
-        :rtype: str
-        """
-
-        # 初始化最后一次失败原因。
-        last_error = ""
-
-        # 循环刷新验证码并尝试校验。
-        for retry_index in range(max_retries):
-            try:
-                # 打印验证码尝试日志。
-                self.ph.info(self.ph.kv("滑块验证码尝试", f"第 {retry_index + 1}/{max_retries} 次", "cyan"))
-
-                # 获取验证码上下文。
-                captcha_payload = self.get_slide_captcha()
-
-                # 识别滑块横向移动距离候选。
-                move_distances = self.captcha_solver.solve_slide_distance_candidates(captcha_payload["originalImage"], captcha_payload["jigsawImage"])
-
-                # 打印滑块距离日志。
-                self.ph.info(self.ph.kv("滑块距离识别完成", ", ".join([f"x={move_distance}" for move_distance in move_distances]), "cyan"))
-
-                # 构建滑块距离候选列表。
-                distance_candidates = self.build_slide_distance_candidates(move_distances)
-
-                # 遍历滑块距离候选值。
-                for distance_candidate in distance_candidates:
-
-                    # 构建验证码校验请求体与登录参数。
-                    check_payload, captcha_verification = self.captcha_solver.build_anji_slide_payload(captcha_payload, distance_candidate, self.slider_client_uid)
-
-                    # 打印验证码校验日志。
-                    self.ph.info(self.ph.kv("提交滑块验证码校验", f"x={distance_candidate}", "cyan"))
-
-                    # 发送验证码校验请求。
-                    result = self.http.post_json(urljoin(self.base_url, "/captcha/check"), check_payload, self.login_page_url)
-
-                    # 解析验证码校验响应。
-                    check_result = self.http.decode_json(result)
-
-                    # 返回校验成功的登录参数。
-                    if check_result.get("repCode") == "0000":
-
-                        # 打印验证码成功日志。
-                        self.ph.success("滑块验证码校验通过")
-
-                        # 返回登录验证码密文。
-                        return captcha_verification
-
-                    # 记录失败原因。
-                    last_error = str(check_result.get("repMsg") or check_result)
-
-                    # 打印候选距离失败日志。
-                    self.ph.warning(self.ph.kv("滑块候选未通过", f"x={distance_candidate}", "yellow"))
-
-                # 打印验证码失败日志。
-                self.ph.warning("滑块验证码校验未通过，准备刷新验证码")
-
-            except Exception as error:
-                # 记录当前验证码处理异常。
-                last_error = str(error)
-
-                # 打印验证码异常日志。
-                self.ph.warning("滑块验证码识别未通过，准备刷新验证码")
-
-            # 最后一轮失败后跳过等待。
-            if retry_index >= max_retries - 1:
-                continue
-
-            # 计算失败后的验证码刷新等待秒数。
-            delay_seconds = random.uniform(2.2, 4.4)
-
-            # 打印等待日志。
-            self.ph.wait(self.ph.kv("验证码失败后等待，预计", f"{delay_seconds:.1f} 秒", "cyan"))
-
-            # 失败后延迟等待，避免连续请求验证码服务。
-            time.sleep(delay_seconds)
-
-        # 抛出验证码失败异常。
-        raise RuntimeError(f"{self.company_name} 滑块验证码校验失败：{last_error}")
-
-    # 定义滑块候选距离构建方法。
-    def build_slide_distance_candidates(self, move_distances):
-        """
-        构建滑块验证码候选距离列表。
-
-        :param move_distances: 识别得到的基础横向距离列表。
-        :type move_distances: list[float] | float
-        :return: 候选横向距离列表。
-        :rtype: list[float]
-        """
-
-        # 定义候选距离的轻微偏移量。
-        offsets = [0, -1, 1, -2, 2, -4, 4, -6, 6, -8, 8]
-
-        # 初始化候选距离列表。
-        candidates = []
-
-        # 兼容单个基础距离输入。
-        base_distances = move_distances if isinstance(move_distances, list) else [move_distances]
-
-        # 遍历基础距离生成候选。
-        for move_distance in base_distances:
-
-            # 遍历偏移量生成候选距离。
-            for offset in offsets:
-
-                # 计算候选距离。
-                candidate = round(float(move_distance) + float(offset), 1)
-
-                # 跳过越界候选距离。
-                if candidate < 0 or candidate > 310:
-
-                    # 进入下一个候选距离。
-                    continue
-
-                # 跳过重复候选距离。
-                if candidate in candidates:
-
-                    # 进入下一个候选距离。
-                    continue
-
-                # 保存候选距离。
-                candidates.append(candidate)
-
-        # 返回候选距离列表。
-        return candidates
-
-    # 定义滑块验证码获取方法。
-    def get_slide_captcha(self):
-        """
-        获取九州通滑块验证码图片。
-
-        :return: 验证码上下文。
-        :rtype: dict
-        """
-
-        # 构建验证码图片请求体。
-        payload = {"captchaType": "blockPuzzle", "clientUid": self.slider_client_uid, "ts": int(__import__("time").time() * 1000)}
-
-        # 打印验证码获取日志。
-        self.ph.info("请求滑块验证码: /captcha/get")
-
-        # 发送验证码图片请求。
-        result = self.http.post_json(urljoin(self.base_url, "/captcha/get"), payload, self.login_page_url)
-
-        # 解析验证码图片响应。
-        data = self.http.decode_json(result)
-
-        # 校验验证码图片响应编码。
-        if data.get("repCode") != "0000":
-            raise RuntimeError(f"{self.company_name} 获取滑块验证码失败：{data.get('repMsg') or data}")
-
-        # 读取验证码业务数据。
-        rep_data = data.get("repData") or {}
-
-        # 解码背景图片。
-        original_image = base64.b64decode(rep_data["originalImageBase64"])
-
-        # 解码拼图图片。
-        jigsaw_image = base64.b64decode(rep_data["jigsawImageBase64"])
-
-        # 返回验证码上下文。
-        return {"token": rep_data["token"], "secretKey": rep_data["secretKey"], "originalImage": original_image, "jigsawImage": jigsaw_image}
-
-    # 定义正式登录提交方法。
-    def submit_login(self, captcha_verification):
-        """
-        提交九州通正式登录请求。
-
-        :param captcha_verification: 滑块验证码二次校验密文。
-        :type captcha_verification: str
-        :return: 正式登录接口响应数据。
-        :rtype: dict
-        """
-
-        # 构建正式登录表单。
-        payload = {"loginName": self.clean_login_name(), "loginPwd": self.clean_login_password(), "rememberMe": "false", "type": "user", "captchaVerification": captcha_verification}
-
-        # 打印正式登录日志。
-        self.ph.info("提交正式登录请求: /user/login")
-
-        # 发送正式登录请求。
-        result = self.http.post_form(urljoin(self.base_url, "/user/login"), payload, self.login_page_url)
 
         # 返回 JSON 响应数据。
         return self.http.decode_json(result)
@@ -694,7 +630,18 @@ class JztPlatform(BasePlatform):
 
         # 校验查询响应。
         if not response_data.get("success"):
-            raise RuntimeError(f"{data_type}视图查询失败：{response_data.get('msg') or response_data}")
+
+            # 读取服务端返回消息。
+            failure_message = str(response_data.get("msg") or response_data)
+
+            # 判断消息命中会话失效特征。
+            if any(keyword in failure_message for keyword in ["登录", "会话", "权限", "授权", "SESSIONID"]):
+
+                # 抛出带人工辅助指引的会话失效异常。
+                raise RuntimeError(f"{data_type}视图查询失败：会话票据已失效，请按人工辅助登录步骤重新登录后重试（{failure_message}）")
+
+            # 抛出常规查询失败异常。
+            raise RuntimeError(f"{data_type}视图查询失败：{failure_message}")
 
         # 读取响应业务数据行。
         all_rows = (response_data.get("data") or {}).get("data") or []
@@ -706,7 +653,7 @@ class JztPlatform(BasePlatform):
         return all_rows
 
     # 定义九州通通用分页查询方法。
-    def query_jzt_data(self, data_type, start_date, end_date, page_size=100):
+    def query_jzt_data(self, data_type, start_date, end_date, page_size=500):
         """
         查询九州通指定类型数据。
 
@@ -1008,7 +955,7 @@ class JztPlatform(BasePlatform):
 
 
     # 定义配送流向分页查询方法。
-    def query_distribution_flow(self, start_date, end_date, page_size=100):
+    def query_distribution_flow(self, start_date, end_date, page_size=500):
         """
         查询配送流向数据。
 
