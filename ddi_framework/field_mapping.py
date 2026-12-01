@@ -1183,6 +1183,43 @@ FIELD_TITLE_MAPPING.update({
     "zonename": "区域名称",
 })
 
+# 追加注册表：越人药品流通平台字段（含批次双键区分口径）。
+FIELD_TITLE_MAPPING.update({
+    "product_no": "商品编号",
+    "product_name": "商品名称",
+    "another_name": "商品别名",
+    "origin": "产地",
+    "approval_no": "批准文号",
+    "commodity_code": "商品编码",
+    "inventory": "库存数量",
+    "invoice_date": "单据日期",
+    "serial_no": "流水号",
+    "serial_number": "流水号",
+    "supplier_code": "供应商编码",
+    "manufacturers_name": "生产厂家名称",
+    "storage_no": "入库单号",
+    "storage_count": "入库数量",
+    "purchase_price": "购进价",
+    "total_price": "总金额",
+    "validity_date": "有效期至",
+    "receipts_type": "单据类型",
+    "price_diff_flag": "价差标志",
+    "year": "年份",
+    "month": "月份",
+    "dealer_code": "商业编码",
+    "dealer_name": "商业名称",
+    "invoice_no": "单据编号",
+    "category": "类别",
+    "count": "数量",
+    "tax_price": "含税单价",
+    "tax_free_price": "无税单价",
+    "accounting_time": "记账时间",
+    "bill_time": "单据时间",
+    "client_area": "客户区域",
+    "spread_order": "铺货单号",
+    "batch": "批次",
+})
+
 
 # 构建小写键索引用于大小写无关的兜底查询。
 _LOWER_KEY_INDEX = {str(key).lower(): key for key in FIELD_TITLE_MAPPING}

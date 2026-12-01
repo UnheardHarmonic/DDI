@@ -80,6 +80,9 @@ from ddi_framework.platforms.rhtnm import RhtnmPlatform
 # 导入国药控股湖北国大平台适配器。
 from ddi_framework.platforms.gykghb import GykghbPlatform
 
+# 导入越人药品流通平台适配器。
+from ddi_framework.platforms.yueren import YuerenPlatform
+
 # 导入漳州天健医药平台适配器。
 from ddi_framework.platforms.zztj import ZztjPlatform
 
@@ -246,6 +249,7 @@ PLATFORM_REGISTRY = {
     "sxtzcx": SxtzcxPlatform,
     "rhtnm": RhtnmPlatform,
     "gykghb": GykghbPlatform,
+    "yueren": YuerenPlatform,
     "zztj": ZztjPlatform,
     "hx": HxPlatform,
     "kcshop": KcshopPlatform,
