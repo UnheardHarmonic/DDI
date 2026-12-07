@@ -27,6 +27,9 @@ import uuid
 # 导入 URL 拼接函数。
 from urllib.parse import urljoin
 
+# 导入 Cookie 对象构造器。
+from http.cookiejar import Cookie
+
 # 导入验证码处理器。
 from ddi_framework import CaptchaSolver
 
@@ -114,15 +117,30 @@ class JztPlatform(BasePlatform):
         self.ph.info(self.ph.kv("访问登录页", self.login_page_url, "cyan"))
 
         # 请求登录页并初始化 Cookie。
-        self.http.get(self.login_page_url)
+        login_page_result = self.http.get(self.login_page_url)
 
         # 打印 Cookie 初始化日志。
         self.ph.success(self.ph.kv("登录页访问完成，当前 Cookie 数", len(list(self.http.cookie_jar)), "green"))
 
+        # 解码登录页 HTML 用于验证码体系判定。
+        login_page_html = login_page_result.body.decode("utf-8", errors="replace")
+
         # 打印登录配置检查日志。
         self.ph.info(self.ph.join(self.ph.kv("登录账号", self.clean_login_name(), "cyan"), self.ph.kv("密码长度", len(self.clean_login_password()), "cyan"), self.ph.kv("密码指纹", self.mask_secret(self.clean_login_password()), "yellow")))
 
-        # 提交账号密码前置校验。
+        # 判定登录页是否已升级为阿里二代验证码。
+        from ddi_framework.aliyun_captcha_login import AliyunCaptchaLoginFlow
+
+        # 命中阿里二代特征时走浏览器登录路线。
+        if AliyunCaptchaLoginFlow.page_has_aliyun_captcha(login_page_html):
+
+            # 打印路线分流日志。
+            self.ph.info("检测到阿里云验证码 2.0，切换浏览器登录路线")
+
+            # 执行浏览器登录并返回结果。
+            return self.login_via_aliyun_browser()
+
+        # 提交账号密码前置校验（旧 Anji 滑块路线，兼容未升级部署）。
         check_result = self.check_account()
 
         # 校验账号密码前置校验结果。
@@ -168,6 +186,112 @@ class JztPlatform(BasePlatform):
 
         # 返回 JSON 响应数据。
         return self.http.decode_json(result)
+
+    # 定义阿里二代验证码浏览器登录方法。
+    def login_via_aliyun_browser(self):
+        """
+        经系统浏览器通过阿里云验证码 2.0 完成登录并回收会话。
+
+        浏览器内由页面自身完成 RSA 密码加密、滑块风控交互与正式登录提交，
+        本方法只负责编排与协议会话回注，不触碰账号凭据留存纪律。
+
+        :return: 登录结果。
+        :rtype: dict
+        """
+
+        # 懒加载浏览器登录模块。
+        from ddi_framework.aliyun_captcha_login import AliyunCaptchaLoginFlow
+
+        # 编排浏览器登录流程（防封台账落在运行目录）。
+        flow_result = AliyunCaptchaLoginFlow(
+            self.login_page_url,
+            self.clean_login_name(),
+            self.clean_login_password(),
+            status_printer=lambda message: self.ph.info(message),
+            guard_ledger_path=os.path.join("runtime", "aliyun_captcha_guard.json"),
+        ).login(max_slide_attempts=3)
+
+        # 回注浏览器会话 Cookie 到协议客户端。
+        self.inject_browser_cookies(flow_result.get("cookies") or [])
+
+        # 打印 Cookie 回注日志。
+        self.ph.success(self.ph.kv("会话 Cookie 回注完成，当前 Cookie 数", len(list(self.http.cookie_jar)), "green"))
+
+        # 校验协议侧会话有效性。
+        session_valid = self.verify_protocol_session()
+
+        # 会话无效时响亮报错。
+        if not session_valid:
+
+            # 抛出会话失效异常。
+            raise RuntimeError(f"{self.company_name} 浏览器登录完成但协议会话校验未通过")
+
+        # 打印会话校验成功日志。
+        self.ph.success("协议会话校验通过")
+
+        # 返回登录结果。
+        return {"success": True, "msg": "浏览器登录成功"}
+
+    # 定义浏览器 Cookie 回注方法。
+    def inject_browser_cookies(self, browser_cookies):
+        """
+        将浏览器回收的会话 Cookie 注入协议请求客户端。
+
+        :param browser_cookies: 浏览器 Cookie 字典列表。
+        :type browser_cookies: list[dict]
+        :return: None。
+        :rtype: None
+        """
+
+        # 遍历浏览器 Cookie 逐条构造标准 Cookie 对象。
+        for item in browser_cookies:
+
+            # 读取 Cookie 作用域。
+            cookie_domain = str(item.get("domain") or "")
+
+            # 读取 Cookie 路径。
+            cookie_path = str(item.get("path") or "/")
+
+            # 构造协议客户端可用的 Cookie 对象。
+            jar_cookie = Cookie(
+                version=0,
+                name=str(item.get("name") or ""),
+                value=str(item.get("value") or ""),
+                port=None,
+                port_specified=False,
+                domain=cookie_domain,
+                domain_specified=cookie_domain.startswith("."),
+                domain_initial_dot=cookie_domain.startswith("."),
+                path=cookie_path,
+                path_specified=cookie_path.startswith("/"),
+                secure=bool(item.get("secure")),
+                expires=item.get("expires"),
+                discard=item.get("expires") is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+            )
+
+            # 注入协议客户端 Cookie 容器。
+            self.http.cookie_jar.set_cookie(jar_cookie)
+
+    # 定义协议会话校验方法。
+    def verify_protocol_session(self):
+        """
+        校验协议客户端携带的会话是否有效（访问首页判定是否被弹回登录页）。
+
+        :return: 会话是否有效。
+        :rtype: bool
+        """
+
+        # 请求登录后首页。
+        index_result = self.http.get(urljoin(self.base_url, "/index.html"), self.login_page_url)
+
+        # 解码首页响应正文。
+        index_html = index_result.body.decode("utf-8", errors="replace")
+
+        # 响应中出现登录页特征即判定会话无效。
+        return "loginName" not in index_html and "initAliyunCaptcha" not in index_html
 
     # 定义滑块验证码校验方法。
     def solve_slide_captcha(self, max_retries=8):
