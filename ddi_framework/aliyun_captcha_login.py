@@ -17,6 +17,7 @@ import json
 import time
 
 # 导入套接字模块（探测空闲调试端口）。
+import random
 import socket
 
 # 导入子进程模块（托管 Edge 生命周期）。
@@ -1299,7 +1300,13 @@ class AliyunCaptchaLoginFlow:
             # 记录滑块提交。
             self.guard.record_slide_submit()
 
-            # 定义单步执行回调（派发可信移动事件并按人手节奏休眠）。
+            # 初始化累计计划时刻（绝对时间调度基准）。
+            planned_elapsed_ms = 0.0
+
+            # 记录拖动起始时刻。
+            drag_start_monotonic = time.monotonic()
+
+            # 定义单步执行回调（按计划时刻表派发可信移动事件并吸收网络往返漂移）。
             def on_step(pointer_x, dy_step, dt_ms):
                 """
                 执行单步鼠标派发。
@@ -1314,11 +1321,20 @@ class AliyunCaptchaLoginFlow:
                 :rtype: None
                 """
 
+                # 声明引用外层作用域的累计计划时刻。
+                nonlocal planned_elapsed_ms
+
+                # 推进累计计划时刻。
+                planned_elapsed_ms += dt_ms
+
                 # 派发可信移动事件。
                 browser.mouse_move(press_x + pointer_x, press_y + dy_step)
 
-                # 按人手节奏休眠。
-                time.sleep(max(0.004, dt_ms / 1000.0))
+                # 计算计划时刻与实际耗时的差值（吸收 CDP 往返漂移）。
+                drift_ms = planned_elapsed_ms - (time.monotonic() - drag_start_monotonic) * 1000.0
+
+                # 按人手节奏休眠（仅在计划领先于实际时等待）。
+                time.sleep(max(0.004, drift_ms / 1000.0))
 
             # 定义拼图位置测量回调（读取页面实时几何）。
             def measure_piece_x(pointer_x_value):
@@ -1361,8 +1377,8 @@ class AliyunCaptchaLoginFlow:
             # 按下滑块按钮。
             browser.mouse_press(press_x, press_y)
 
-            # 人手节奏停顿（起手迟滞）。
-            time.sleep(0.24)
+            # 人手节奏停顿（起手迟滞，时长随机化）。
+            time.sleep(0.17 + random.uniform(0.0, 0.16))
 
             # 执行闭环拖动（派发与测量共用主循环，保证所见即所拖；目标为拼图块左缘位置）。
             drag_result = ClosedLoopController(HumanTrajectoryEngine(), float(piece_target_x), measure_piece_x, slider_max=float(slider_max), seed=None).run(on_step=on_step, initial_piece_x=float(initial_piece_x))
@@ -1370,8 +1386,8 @@ class AliyunCaptchaLoginFlow:
             # 输出拖动结果。
             self.status_printer(f"拖动完成：步数 {len(drag_result.steps)}，最终误差 {drag_result.final_error:.1f}px")
 
-            # 凝视停顿后释放按钮。
-            time.sleep(0.28)
+            # 凝视停顿后释放按钮（时长随机化）。
+            time.sleep(0.2 + random.uniform(0.0, 0.2))
 
             # 释放滑块按钮。
             browser.mouse_release(press_x + drag_result.pointer_path[-1], press_y)
