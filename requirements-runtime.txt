@@ -1,0 +1,7 @@
+# DDI 运行时依赖（GUI 之外）。
+
+# CDP 浏览器通道（阿里二代滑块登录与御博 STTP 平台共用）。
+websocket-client>=1.9.2
+
+# 验证码识别（金华英特算术验证码 OCR 引擎）。
+rapidocr_onnxruntime>=1.4.4

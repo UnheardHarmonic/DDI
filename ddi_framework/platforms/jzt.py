@@ -15,16 +15,20 @@ import time
 # 导入操作系统接口模块。
 import os
 
+# 导入 UUID 生成模块。
+import uuid
+
 # 导入 JSON 编解码模块。
 import json
 
 # 导入日期解析模块。
 from datetime import datetime
 
-# 导入 UUID 生成模块。
-
 # 导入 URL 拼接函数。
 from urllib.parse import urljoin
+
+# 导入验证码处理器。
+from ddi_framework import CaptchaSolver
 
 # 导入协议请求客户端。
 from ddi_framework import ProtocolHttpClient
@@ -82,6 +86,12 @@ class JztPlatform(BasePlatform):
         # 初始化协议请求客户端。
         self.http = ProtocolHttpClient(self.base_url)
 
+        # 初始化验证码处理器。
+        self.captcha_solver = CaptchaSolver()
+
+        # 生成滑块客户端标识。
+        self.slider_client_uid = f"slider-{uuid.uuid4()}"
+
         # 保存查询接口路径。
         self.query_api_path = account.get("查询接口", "/_yvanui/query")
 
@@ -94,11 +104,13 @@ class JztPlatform(BasePlatform):
     # 定义九州通登录方法。
     def login(self):
         """
-        执行九州通协议登录（阿里云滑块验证码版会话票据复用模式）。
+        执行九州通协议登录（会话票据复用 + 阿里云滑块自动登录 + 旧滑块兜底三层模式）。
 
         平台已升级阿里云滑块验证码（服务端调用 VerifyIntelligentCaptcha
-        二次校验），纯协议无法伪造验签参数，登录依赖人工在浏览器完成
-        一次滑块验证，其后以会话票据文件复用已认证会话。
+        二次校验），登录按三层顺序执行：优先复用会话票据文件中的人工
+        或自动登录会话；票据缺失或失效时检测登录页验证码体系，命中阿
+        里云验证码 2.0 即经 CDP 浏览器自动完成滑块验证并回收会话；未
+        升级部署回退旧版 Anji 滑块纯协议路线。
 
         :return: 登录结果。
         :rtype: dict
@@ -111,7 +123,7 @@ class JztPlatform(BasePlatform):
         self.ph.info(self.ph.kv("访问登录页", self.login_page_url, "cyan"))
 
         # 请求登录页并初始化 Cookie。
-        self.http.get(self.login_page_url)
+        login_page_result = self.http.get(self.login_page_url)
 
         # 尝试恢复会话票据。
         if self.try_restore_session():
@@ -125,19 +137,58 @@ class JztPlatform(BasePlatform):
             # 返回登录结果摘要。
             return {"success": True, "msg": "会话票据复用"}
 
-        # 构建人工辅助登录指引文本。
-        guidance = (
-            f"{self.company_name} 需要人工辅助登录：九州通平台已升级阿里云滑块验证码，纯协议无法自动通过。\n"
-            f"操作步骤：\n"
-            f"1. 用浏览器打开 {self.login_page_url}，输入账号密码登录（拖一次滑块）；\n"
-            f"2. 登录成功后按 F12 打开开发者工具 → Application（应用）→ Cookie → {self.base_url.split('//')[-1]}；\n"
-            f"3. 找到会话 Cookie（JSESSIONID 或同名会话键），复制其完整值；\n"
-            f"4. 编辑会话票据文件 {self.session_ticket_path()}，将 Cookie 值填入对应键；\n"
-            f"5. 重新运行本任务，票据有效期内无需再次人工登录。"
-        )
+        # 解码登录页 HTML 用于验证码体系判定。
+        login_page_html = login_page_result.body.decode("utf-8", errors="replace")
 
-        # 抛出含指引的人工辅助登录异常。
-        raise RuntimeError(guidance)
+        # 懒加载浏览器登录模块。
+        from ddi_framework.aliyun_captcha_login import AliyunCaptchaLoginFlow
+
+        # 判定登录页是否已升级为阿里二代验证码。
+        if AliyunCaptchaLoginFlow.page_has_aliyun_captcha(login_page_html):
+
+            # 打印路线分流日志。
+            self.ph.info("检测到阿里云验证码 2.0，切换浏览器自动登录路线")
+
+            # 执行浏览器自动登录（方法内部完成 Cookie 回注、会话校验与票据保存）。
+            login_result = self.login_via_aliyun_browser()
+
+            # 标记当前协议会话已登录。
+            self.logged_in = True
+
+            # 返回浏览器登录结果。
+            return login_result
+
+        # 打印登录配置检查日志。
+        self.ph.info(self.ph.join(self.ph.kv("登录账号", self.clean_login_name(), "cyan"), self.ph.kv("密码长度", len(self.clean_login_password()), "cyan"), self.ph.kv("密码指纹", self.mask_secret(self.clean_login_password()), "yellow")))
+
+        # 提交账号密码前置校验（旧 Anji 滑块路线，兼容未升级部署）。
+        check_result = self.check_account()
+
+        # 校验账号密码前置校验结果。
+        if not check_result.get("success"):
+            raise RuntimeError(f"{self.company_name} 账号密码前置校验失败：{check_result.get('msg') or check_result}")
+
+        # 打印账号校验成功日志。
+        self.ph.success("账号密码前置校验通过")
+
+        # 获取滑块验证码二次校验密文。
+        captcha_verification = self.solve_slide_captcha()
+
+        # 提交正式登录请求。
+        login_result = self.submit_login(captcha_verification)
+
+        # 校验正式登录结果。
+        if not login_result.get("success"):
+            raise RuntimeError(f"{self.company_name} 正式登录失败：{login_result.get('msg') or login_result}")
+
+        # 标记当前协议会话已登录。
+        self.logged_in = True
+
+        # 打印正式登录成功日志。
+        self.ph.success(f"正式登录成功: {login_result.get('msg', '登录成功')}")
+
+        # 返回登录结果。
+        return login_result
 
     # 定义会话票据路径解析方法。
     def session_ticket_path(self):
@@ -249,6 +300,28 @@ class JztPlatform(BasePlatform):
         # 构建并返回标准 Cookie 对象。
         return Cookie(version=0, name=str(cookie_item.get("name", "")), value=str(cookie_item.get("value", "")), port=None, port_specified=False, domain=host_name, domain_specified=False, domain_initial_dot=False, path="/", path_specified=True, secure=False, expires=None, discard=True, comment=None, comment_url=None, rest={}, rfc2109=False)
 
+    # 定义会话票据清除方法。
+    def clear_session_ticket(self):
+
+        """
+        删除失效的会话票据文件。
+
+        :return: None。
+        :rtype: None
+        """
+
+        # 解析票据文件路径。
+        ticket_path = self.session_ticket_path()
+
+        # 判断票据文件存在。
+        if os.path.exists(ticket_path):
+
+            # 删除票据文件。
+            os.remove(ticket_path)
+
+            # 打印票据清除日志。
+            self.ph.warning(self.ph.kv("会话票据已清除", ticket_path, "yellow"))
+
     # 定义会话票据保存方法。
     def save_session_ticket(self, cookies):
 
@@ -303,6 +376,311 @@ class JztPlatform(BasePlatform):
         # 返回 JSON 响应数据。
         return self.http.decode_json(result)
 
+    # 定义阿里二代验证码浏览器登录方法。
+    def login_via_aliyun_browser(self):
+        """
+        经系统浏览器通过阿里云验证码 2.0 完成登录并回收会话。
+
+        浏览器内由页面自身完成 RSA 密码加密、滑块风控交互与正式登录提交，
+        本方法只负责编排与协议会话回注，不触碰账号凭据留存纪律。
+
+        :return: 登录结果。
+        :rtype: dict
+        """
+
+        # 懒加载浏览器登录模块。
+        from ddi_framework.aliyun_captcha_login import AliyunCaptchaLoginFlow
+
+        # 编排浏览器登录流程（防封台账落在运行目录）。
+        flow_result = AliyunCaptchaLoginFlow(
+            self.login_page_url,
+            self.clean_login_name(),
+            self.clean_login_password(),
+            status_printer=lambda message: self.ph.info(message),
+            guard_ledger_path=os.path.join("runtime", "aliyun_captcha_guard.json"),
+        ).login(max_slide_attempts=3)
+
+        # 回注浏览器会话 Cookie 到协议客户端。
+        self.inject_browser_cookies(flow_result.get("cookies") or [])
+
+        # 打印 Cookie 回注日志。
+        self.ph.success(self.ph.kv("会话 Cookie 回注完成，当前 Cookie 数", len(list(self.http.cookie_jar)), "green"))
+
+        # 校验协议侧会话有效性。
+        session_valid = self.verify_protocol_session()
+
+        # 会话无效时响亮报错。
+        if not session_valid:
+
+            # 抛出会话失效异常。
+            raise RuntimeError(f"{self.company_name} 浏览器登录完成但协议会话校验未通过")
+
+        # 打印会话校验成功日志。
+        self.ph.success("协议会话校验通过")
+
+        # 将浏览器会话 Cookie 落为会话票据（令牌有效期内免开浏览器）。
+        self.save_session_ticket(flow_result.get("cookies") or [])
+
+        # 返回登录结果。
+        return {"success": True, "msg": "浏览器登录成功"}
+
+    # 定义浏览器 Cookie 回注方法。
+    def inject_browser_cookies(self, browser_cookies):
+        """
+        将浏览器回收的会话 Cookie 注入协议请求客户端。
+
+        :param browser_cookies: 浏览器 Cookie 字典列表。
+        :type browser_cookies: list[dict]
+        :return: None。
+        :rtype: None
+        """
+
+        # 遍历浏览器 Cookie 逐条构造标准 Cookie 对象。
+        for item in browser_cookies:
+
+            # 读取 Cookie 作用域。
+            cookie_domain = str(item.get("domain") or "")
+
+            # 读取 Cookie 路径。
+            cookie_path = str(item.get("path") or "/")
+
+            # 构造协议客户端可用的 Cookie 对象。
+            jar_cookie = Cookie(
+                version=0,
+                name=str(item.get("name") or ""),
+                value=str(item.get("value") or ""),
+                port=None,
+                port_specified=False,
+                domain=cookie_domain,
+                domain_specified=cookie_domain.startswith("."),
+                domain_initial_dot=cookie_domain.startswith("."),
+                path=cookie_path,
+                path_specified=cookie_path.startswith("/"),
+                secure=bool(item.get("secure")),
+                expires=item.get("expires"),
+                discard=item.get("expires") is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+            )
+
+            # 注入协议客户端 Cookie 容器。
+            self.http.cookie_jar.set_cookie(jar_cookie)
+
+    # 定义协议会话校验方法。
+    def verify_protocol_session(self):
+        """
+        校验协议客户端携带的会话是否有效（访问首页判定是否被弹回登录页）。
+
+        :return: 会话是否有效。
+        :rtype: bool
+        """
+
+        # 请求登录后首页。
+        index_result = self.http.get(urljoin(self.base_url, "/index.html"), self.login_page_url)
+
+        # 解码首页响应正文。
+        index_html = index_result.body.decode("utf-8", errors="replace")
+
+        # 响应中出现登录页特征即判定会话无效。
+        return "loginName" not in index_html and "initAliyunCaptcha" not in index_html
+
+    # 定义滑块验证码校验方法。
+    def solve_slide_captcha(self, max_retries=8):
+        """
+        完成九州通滑块验证码校验。
+
+        :param max_retries: 最大验证码刷新次数。
+        :type max_retries: int
+        :return: 正式登录接口所需的验证码密文。
+        :rtype: str
+        """
+
+        # 初始化最后一次失败原因。
+        last_error = ""
+
+        # 循环刷新验证码并尝试校验。
+        for retry_index in range(max_retries):
+            try:
+                # 打印验证码尝试日志。
+                self.ph.info(self.ph.kv("滑块验证码尝试", f"第 {retry_index + 1}/{max_retries} 次", "cyan"))
+
+                # 获取验证码上下文。
+                captcha_payload = self.get_slide_captcha()
+
+                # 识别滑块横向移动距离候选。
+                move_distances = self.captcha_solver.solve_slide_distance_candidates(captcha_payload["originalImage"], captcha_payload["jigsawImage"])
+
+                # 打印滑块距离日志。
+                self.ph.info(self.ph.kv("滑块距离识别完成", ", ".join([f"x={move_distance}" for move_distance in move_distances]), "cyan"))
+
+                # 构建滑块距离候选列表。
+                distance_candidates = self.build_slide_distance_candidates(move_distances)
+
+                # 遍历滑块距离候选值。
+                for distance_candidate in distance_candidates:
+
+                    # 构建验证码校验请求体与登录参数。
+                    check_payload, captcha_verification = self.captcha_solver.build_anji_slide_payload(captcha_payload, distance_candidate, self.slider_client_uid)
+
+                    # 打印验证码校验日志。
+                    self.ph.info(self.ph.kv("提交滑块验证码校验", f"x={distance_candidate}", "cyan"))
+
+                    # 发送验证码校验请求。
+                    result = self.http.post_json(urljoin(self.base_url, "/captcha/check"), check_payload, self.login_page_url)
+
+                    # 解析验证码校验响应。
+                    check_result = self.http.decode_json(result)
+
+                    # 返回校验成功的登录参数。
+                    if check_result.get("repCode") == "0000":
+
+                        # 打印验证码成功日志。
+                        self.ph.success("滑块验证码校验通过")
+
+                        # 返回登录验证码密文。
+                        return captcha_verification
+
+                    # 记录失败原因。
+                    last_error = str(check_result.get("repMsg") or check_result)
+
+                    # 打印候选距离失败日志。
+                    self.ph.warning(self.ph.kv("滑块候选未通过", f"x={distance_candidate}", "yellow"))
+
+                # 打印验证码失败日志。
+                self.ph.warning("滑块验证码校验未通过，准备刷新验证码")
+
+            except Exception as error:
+                # 记录当前验证码处理异常。
+                last_error = str(error)
+
+                # 打印验证码异常日志。
+                self.ph.warning("滑块验证码识别未通过，准备刷新验证码")
+
+            # 最后一轮失败后跳过等待。
+            if retry_index >= max_retries - 1:
+                continue
+
+            # 计算失败后的验证码刷新等待秒数。
+            delay_seconds = random.uniform(2.2, 4.4)
+
+            # 打印等待日志。
+            self.ph.wait(self.ph.kv("验证码失败后等待，预计", f"{delay_seconds:.1f} 秒", "cyan"))
+
+            # 失败后延迟等待，避免连续请求验证码服务。
+            time.sleep(delay_seconds)
+
+        # 抛出验证码失败异常。
+        raise RuntimeError(f"{self.company_name} 滑块验证码校验失败：{last_error}")
+
+    # 定义滑块候选距离构建方法。
+    def build_slide_distance_candidates(self, move_distances):
+        """
+        构建滑块验证码候选距离列表。
+
+        :param move_distances: 识别得到的基础横向距离列表。
+        :type move_distances: list[float] | float
+        :return: 候选横向距离列表。
+        :rtype: list[float]
+        """
+
+        # 定义候选距离的轻微偏移量。
+        offsets = [0, -1, 1, -2, 2, -4, 4, -6, 6, -8, 8]
+
+        # 初始化候选距离列表。
+        candidates = []
+
+        # 兼容单个基础距离输入。
+        base_distances = move_distances if isinstance(move_distances, list) else [move_distances]
+
+        # 遍历基础距离生成候选。
+        for move_distance in base_distances:
+
+            # 遍历偏移量生成候选距离。
+            for offset in offsets:
+
+                # 计算候选距离。
+                candidate = round(float(move_distance) + float(offset), 1)
+
+                # 跳过越界候选距离。
+                if candidate < 0 or candidate > 310:
+
+                    # 进入下一个候选距离。
+                    continue
+
+                # 跳过重复候选距离。
+                if candidate in candidates:
+
+                    # 进入下一个候选距离。
+                    continue
+
+                # 保存候选距离。
+                candidates.append(candidate)
+
+        # 返回候选距离列表。
+        return candidates
+
+    # 定义滑块验证码获取方法。
+    def get_slide_captcha(self):
+        """
+        获取九州通滑块验证码图片。
+
+        :return: 验证码上下文。
+        :rtype: dict
+        """
+
+        # 构建验证码图片请求体。
+        payload = {"captchaType": "blockPuzzle", "clientUid": self.slider_client_uid, "ts": int(__import__("time").time() * 1000)}
+
+        # 打印验证码获取日志。
+        self.ph.info("请求滑块验证码: /captcha/get")
+
+        # 发送验证码图片请求。
+        result = self.http.post_json(urljoin(self.base_url, "/captcha/get"), payload, self.login_page_url)
+
+        # 解析验证码图片响应。
+        data = self.http.decode_json(result)
+
+        # 校验验证码图片响应编码。
+        if data.get("repCode") != "0000":
+            raise RuntimeError(f"{self.company_name} 获取滑块验证码失败：{data.get('repMsg') or data}")
+
+        # 读取验证码业务数据。
+        rep_data = data.get("repData") or {}
+
+        # 解码背景图片。
+        original_image = base64.b64decode(rep_data["originalImageBase64"])
+
+        # 解码拼图图片。
+        jigsaw_image = base64.b64decode(rep_data["jigsawImageBase64"])
+
+        # 返回验证码上下文。
+        return {"token": rep_data["token"], "secretKey": rep_data["secretKey"], "originalImage": original_image, "jigsawImage": jigsaw_image}
+
+    # 定义正式登录提交方法。
+    def submit_login(self, captcha_verification):
+        """
+        提交九州通正式登录请求。
+
+        :param captcha_verification: 滑块验证码二次校验密文。
+        :type captcha_verification: str
+        :return: 正式登录接口响应数据。
+        :rtype: dict
+        """
+
+        # 构建正式登录表单。
+        payload = {"loginName": self.clean_login_name(), "loginPwd": self.clean_login_password(), "rememberMe": "false", "type": "user", "captchaVerification": captcha_verification}
+
+        # 打印正式登录日志。
+        self.ph.info("提交正式登录请求: /user/login")
+
+        # 发送正式登录请求。
+        result = self.http.post_form(urljoin(self.base_url, "/user/login"), payload, self.login_page_url)
+
+        # 返回 JSON 响应数据。
+        return self.http.decode_json(result)
+
+    # 定义登录账号清洗方法。
     # 定义登录账号清洗方法。
     def clean_login_name(self):
         """
@@ -580,7 +958,7 @@ class JztPlatform(BasePlatform):
         return rendered_params
 
     # 定义视图查询方法。
-    def query_view_data(self, data_type, start_date=None, end_date=None):
+    def query_view_data(self, data_type, start_date=None, end_date=None, _retry_after_relogin=False):
 
         """
         通过视图查询映射查询单请求全量数据。
@@ -622,8 +1000,37 @@ class JztPlatform(BasePlatform):
         # 打印查询请求日志。
         self.ph.info(self.ph.kv(f"请求{data_type}视图查询", view_config.get("sqlId"), "cyan"))
 
-        # 发送视图查询请求。
-        result = self.http.post_json(urljoin(self.base_url, self.query_api_path), payload, self.login_page_url)
+        # 发送视图查询请求（捕获票据过期引发的 HTTP 401）。
+        try:
+
+            result = self.http.post_json(urljoin(self.base_url, self.query_api_path), payload, self.login_page_url)
+
+        # 处理会话失效的 401 响应（协议客户端包装为 RuntimeError）。
+        except RuntimeError as request_error:
+
+            # 读取异常文本用于状态码判定。
+            error_text = str(request_error)
+
+            # 判断状态码为未授权且尚未重登重试。
+            if "HTTP 401" in error_text and not _retry_after_relogin:
+
+                # 打印票据失效日志。
+                self.ph.warning(self.ph.kv("会话票据已失效（HTTP 401）", "触发自动重登", "yellow"))
+
+                # 清除失效票据文件。
+                self.clear_session_ticket()
+
+                # 重置登录状态触发重新登录。
+                self.logged_in = False
+
+                # 重新执行平台登录（自动走阿里云浏览器登录路线）。
+                self.login()
+
+                # 重新执行全量查询（仅自动重登重试一次）。
+                return self.query_view_data(data_type, start_date, end_date, _retry_after_relogin=True)
+
+            # 其余请求异常原样抛出。
+            raise
 
         # 解析查询响应。
         response_data = self.http.decode_json(result)
@@ -635,10 +1042,28 @@ class JztPlatform(BasePlatform):
             failure_message = str(response_data.get("msg") or response_data)
 
             # 判断消息命中会话失效特征。
-            if any(keyword in failure_message for keyword in ["登录", "会话", "权限", "授权", "SESSIONID"]):
+            if any(keyword in failure_message for keyword in ["登录", "会话", "权限", "授权", "SESSIONID", "未授权"]):
 
-                # 抛出带人工辅助指引的会话失效异常。
-                raise RuntimeError(f"{data_type}视图查询失败：会话票据已失效，请按人工辅助登录步骤重新登录后重试（{failure_message}）")
+                # 判断已经重登重试过仍失败。
+                if _retry_after_relogin:
+
+                    # 抛出带人工辅助指引的会话失效异常。
+                    raise RuntimeError(f"{data_type}视图查询失败：重新登录后仍会话失效，请人工核对账号状态（{failure_message}）")
+
+                # 打印票据失效日志。
+                self.ph.warning(self.ph.kv("会话票据已失效", failure_message[:120], "yellow"))
+
+                # 清除失效票据文件。
+                self.clear_session_ticket()
+
+                # 重置登录状态触发重新登录。
+                self.logged_in = False
+
+                # 重新执行平台登录（自动走阿里云浏览器登录路线）。
+                self.login()
+
+                # 重新执行全量查询（仅自动重登重试一次）。
+                return self.query_view_data(data_type, start_date, end_date, _retry_after_relogin=True)
 
             # 抛出常规查询失败异常。
             raise RuntimeError(f"{data_type}视图查询失败：{failure_message}")
@@ -687,6 +1112,9 @@ class JztPlatform(BasePlatform):
         # 初始化总记录数。
         total_count = None
 
+        # 初始化会话失效自动重登标志。
+        session_relogged = False
+
         # 循环分页查询。
         while True:
 
@@ -696,8 +1124,40 @@ class JztPlatform(BasePlatform):
             # 打印当前分页查询日志。
             self.ph.info(self.ph.join(self.ph.kv(f"请求{data_type}分页", f"offset={offset}", "cyan"), self.ph.kv("limit", page_size, "cyan")))
 
-            # 发送查询请求。
-            result = self.http.post_json(urljoin(self.base_url, self.query_api_path), payload, self.login_page_url)
+            # 发送查询请求（捕获票据过期引发的 HTTP 401）。
+            try:
+
+                result = self.http.post_json(urljoin(self.base_url, self.query_api_path), payload, self.login_page_url)
+
+            # 处理会话失效的 401 响应（协议客户端包装为 RuntimeError）。
+            except RuntimeError as request_error:
+
+                # 读取异常文本用于状态码判定。
+                error_text = str(request_error)
+
+                # 判断状态码为未授权且尚未自动重登。
+                if "HTTP 401" in error_text and not session_relogged:
+
+                    # 打印票据失效日志。
+                    self.ph.warning(self.ph.kv("会话票据已失效（HTTP 401）", "触发自动重登", "yellow"))
+
+                    # 清除失效票据文件。
+                    self.clear_session_ticket()
+
+                    # 重置登录状态触发重新登录。
+                    self.logged_in = False
+
+                    # 重新执行平台登录（自动走阿里云浏览器登录路线）。
+                    self.login()
+
+                    # 标记已自动重登（避免死循环）。
+                    session_relogged = True
+
+                    # 重发当前分页查询。
+                    continue
+
+                # 其余请求异常原样抛出。
+                raise
 
             # 解析查询响应。
             response_data = self.http.decode_json(result)
