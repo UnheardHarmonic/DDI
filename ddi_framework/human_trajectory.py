@@ -518,6 +518,105 @@ class HumanTrajectoryEngine:
         return correct_steps
 
 
+class TemplateTrajectoryEngine(HumanTrajectoryEngine):
+    """
+    使用真人轨迹模板的轨迹引擎。
+
+    模板提供每步时间与纵向往复，闭环控制器仍按碎片实测位置修正横向往复，
+    不把模板位移当作碎片实际位移。
+
+    :param template: 含 pointermove 事件序列的模板数据。
+    :type template: Dict
+    :param seed: 随机种子。
+    :type seed: int | None
+    :return: 模板轨迹引擎实例。
+    :rtype: TemplateTrajectoryEngine
+    """
+
+    def __init__(self, template, seed=None):
+
+        # 继承通用轨迹引擎的随机源。
+        super().__init__(seed=seed)
+
+        # 只保留真人移动事件，按下与松开由浏览器流程单独执行。
+        self.events = [event for event in (template.get("events") or []) if event.get("type") == "pointermove"]
+        self.template = template
+
+    def build_drag(self, pointer_distance, duration_ms=None, overshoot=True):
+        """
+        按目标手柄距离缩放真人模板轨迹。
+
+        :param pointer_distance: 手柄计划位移。
+        :type pointer_distance: float
+        :param duration_ms: 可选总耗时，默认保留真人节奏。
+        :type duration_ms: float | None
+        :param overshoot: 是否使用模板自带的过冲回拉。
+        :type overshoot: bool
+        :return: 真人模板拖动计划。
+        :rtype: DragPlan
+        """
+
+        # 模板事件不足时回退通用仿人曲线。
+        if len(self.events) < 2:
+
+            # 调用通用轨迹生成。
+            return super().build_drag(pointer_distance, duration_ms=duration_ms, overshoot=overshoot)
+
+        # 读取真人移动事件的起始坐标与位移。
+        first_event = self.events[0]
+        base_x = float(first_event["x"])
+        base_y = float(first_event["y"])
+        template_distance = float(self.template.get("distance_px") or (float(self.events[-1]["x"]) - base_x))
+
+        # 模板无有效位移时回退通用仿人曲线。
+        if abs(template_distance) < 1e-6:
+
+            # 调用通用轨迹生成。
+            return super().build_drag(pointer_distance, duration_ms=duration_ms, overshoot=overshoot)
+
+        # 计算横向缩放与可选时间缩放。
+        distance_scale = float(pointer_distance) / template_distance
+        template_duration = float(self.events[-1]["t"] or 1.0)
+        time_scale = float(duration_ms) / template_duration if duration_ms is not None else 1.0
+
+        # 初始化差分基准与输出轨迹。
+        previous_x = base_x
+        previous_y = base_y
+        previous_t = float(first_event["t"])
+        steps = []
+
+        # 将真人绝对事件转换为控制器使用的逐步位移。
+        for event in self.events[1:]:
+
+            # 读取当前真人事件。
+            current_x = float(event["x"])
+            current_y = float(event["y"])
+            current_t = float(event["t"])
+
+            # 生成横向缩放位移、原始纵向往复与真人耗时。
+            step_dx = (current_x - previous_x) * distance_scale
+            step_dy = current_y - previous_y
+            step_dt = (current_t - previous_t) * time_scale
+            steps.append(TrajectoryStep(round(step_dx, 2), round(step_dy, 2), round(step_dt, 2)))
+
+            # 更新差分基准。
+            previous_x = current_x
+            previous_y = current_y
+            previous_t = current_t
+
+        # 计算模板过冲峰值。
+        peak_pointer = max((float(event["x"]) - base_x) * distance_scale for event in self.events)
+
+        # 返回带真人起手停顿的轨迹计划。
+        return DragPlan(
+            steps=steps,
+            leading_pause_ms=round(float(first_event["t"]) * time_scale, 2),
+            target_pointer=round(float(pointer_distance), 2),
+            peak_pointer=round(peak_pointer, 2),
+            duration_ms=round(template_duration * time_scale, 2),
+        )
+
+
 class ClosedLoopController:
     """
     变速缺口闭环对齐控制器。
@@ -778,7 +877,7 @@ class ClosedLoopController:
         fresh_gain = gain_estimate if gain_estimate > 0.05 else 0.5
 
         # 收敛段循环直至容差内或守卫耗尽。
-        while fine_guard < 150 and len(steps) < self.MAX_STEPS + 150:
+        while fine_guard < 300 and len(steps) < self.MAX_STEPS + 300:
 
             # 读取当前拼图剩余距离。
             piece_remaining = self.gap_x - piece_current
@@ -796,7 +895,7 @@ class ClosedLoopController:
             expected_step = abs(piece_remaining) / max(fresh_gain, 0.05) * self.random_source.uniform(0.45, 0.85)
 
             # 夹紧微步步长到人手微调幅度。
-            micro_step = min(1.6, max(0.15, expected_step)) * move_sign
+            micro_step = min(1.8, max(0.35, expected_step)) * move_sign
 
             # 计算推进后的指针位置并夹紧滑条边界。
             pointer_x = min(self.slider_max, max(0.0, pointer_x + micro_step))
@@ -822,8 +921,8 @@ class ClosedLoopController:
             # 计算本步指针位移。
             pointer_delta = pointer_x - (pointer_path[-1] if pointer_path else 0.0)
 
-            # 有效位移时刷新最新实测增益并融合历史估计。
-            if abs(pointer_delta) > 0.3:
+            # 微步也需纳入测量，避免高增益后一直原地小步挪动。
+            if abs(pointer_delta) > 0.05:
 
                 # 计算本步瞬时增益。
                 instant_gain = piece_delta / pointer_delta
@@ -831,8 +930,8 @@ class ClosedLoopController:
                 # 校验瞬时增益方向有效时才采纳。
                 if instant_gain > 0:
 
-                    # 刷新最新实测增益。
-                    fresh_gain = instant_gain
+                    # 平滑融合瞬时增益并夹紧异常值，不让一次突然加速主导后续全程。
+                    fresh_gain = min(2.0, max(0.2, 0.65 * fresh_gain + 0.35 * instant_gain))
 
                     # 指数滑动平均融合历史估计。
                     gain_estimate = 0.7 * gain_estimate + 0.3 * instant_gain

@@ -24,6 +24,9 @@ import json
 # 导入日期解析模块。
 from datetime import datetime
 
+# 导入标准 Cookie 构造器。
+from http.cookiejar import Cookie
+
 # 导入 URL 拼接函数。
 from urllib.parse import urljoin
 
@@ -122,8 +125,23 @@ class JztPlatform(BasePlatform):
         # 打印登录页访问日志。
         self.ph.info(self.ph.kv("访问登录页", self.login_page_url, "cyan"))
 
-        # 请求登录页并初始化 Cookie。
-        login_page_result = self.http.get(self.login_page_url)
+        # 请求登录页并初始化 Cookie；TLS 偶发断连时低频补试一次。
+        try:
+            login_page_result = self.http.get(self.login_page_url)
+        except RuntimeError as error:
+            if "网络请求失败" not in str(error):
+                raise
+            self.ph.warning("登录页连接中断，2 秒后补试一次")
+            time.sleep(2.0)
+            try:
+                login_page_result = self.http.get(self.login_page_url)
+            except RuntimeError as retry_error:
+                if "网络请求失败" not in str(retry_error):
+                    raise
+                self.ph.warning("协议探测不可用，直接使用当前阿里验证码浏览器路线")
+                login_result = self.login_via_aliyun_browser()
+                self.logged_in = True
+                return login_result
 
         # 尝试恢复会话票据。
         if self.try_restore_session():
@@ -147,7 +165,7 @@ class JztPlatform(BasePlatform):
         if AliyunCaptchaLoginFlow.page_has_aliyun_captcha(login_page_html):
 
             # 打印路线分流日志。
-            self.ph.info("检测到阿里云验证码 2.0，切换浏览器自动登录路线")
+            self.ph.info("检测到阿里云验证码 2.0，切换浏览器闭环登录路线")
 
             # 执行浏览器自动登录（方法内部完成 Cookie 回注、会话校验与票据保存）。
             login_result = self.login_via_aliyun_browser()
@@ -398,7 +416,11 @@ class JztPlatform(BasePlatform):
             self.clean_login_password(),
             status_printer=lambda message: self.ph.info(message),
             guard_ledger_path=os.path.join("runtime", "aliyun_captcha_guard.json"),
-        ).login(max_slide_attempts=3)
+            edge_path=self.account.get("浏览器路径"),
+            headless=bool(self.account.get("浏览器无头", False)),
+            daily_page_limit=int(self.account.get("每日页面上限", 0)),
+            daily_slide_limit=int(self.account.get("每日滑块上限", 0)),
+        ).login(max_slide_attempts=int(self.account.get("滑块最大尝试", 3)))
 
         # 回注浏览器会话 Cookie 到协议客户端。
         self.inject_browser_cookies(flow_result.get("cookies") or [])

@@ -5,6 +5,7 @@ from PyInstaller.utils.hooks import collect_all
 
 project_root = Path(SPECPATH).resolve().parent
 datas = []
+datas.append((str(project_root / "tools" / "human_slide_trail.json"), "."))
 
 # 收集本机私有账号配置到运行资源根目录。
 datas.append((str(project_root / "ddi_framework" / "account_config_local.py"), "."))

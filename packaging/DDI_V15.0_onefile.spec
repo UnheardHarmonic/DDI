@@ -16,6 +16,7 @@ project_root = Path(SPECPATH).resolve().parent
 
 # 初始化数据文件集合。
 datas = []
+datas.append((str(project_root / "tools" / "human_slide_trail.json"), "."))
 
 # 收集本机私有账号配置到运行资源根目录。
 datas.append((str(project_root / "ddi_framework" / "account_config_local.py"), "."))

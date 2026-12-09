@@ -10,6 +10,9 @@
 # 导入系统接口模块。
 import os
 
+# 导入随机数模块。
+import random
+
 # 导入 JSON 编解码模块。
 import json
 
@@ -17,7 +20,6 @@ import json
 import time
 
 # 导入套接字模块（探测空闲调试端口）。
-import random
 import socket
 
 # 导入子进程模块（托管 Edge 生命周期）。
@@ -45,7 +47,7 @@ from datetime import date
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # 导入人手轨迹引擎。
-from ddi_framework.human_trajectory import ClosedLoopController, HumanTrajectoryEngine
+from ddi_framework.human_trajectory import ClosedLoopController, HumanTrajectoryEngine, TemplateTrajectoryEngine
 
 
 class CaptchaFrequencyGuard:
@@ -67,7 +69,7 @@ class CaptchaFrequencyGuard:
     :rtype: CaptchaFrequencyGuard
     """
 
-    def __init__(self, ledger_path, daily_page_limit=10, daily_slide_limit=10, min_slide_interval_sec=120.0):
+    def __init__(self, ledger_path, daily_page_limit=0, daily_slide_limit=0, min_slide_interval_sec=120.0):
 
         # 保存台账文件路径。
         self.ledger_path = str(ledger_path)
@@ -193,7 +195,7 @@ class CaptchaFrequencyGuard:
         entry = self._load_ledger()
 
         # 额度耗尽时响亮熔断。
-        if entry["page_loads"] >= self.daily_page_limit:
+        if self.daily_page_limit > 0 and entry["page_loads"] >= self.daily_page_limit:
 
             # 抛出熔断异常并说明原因与解除方式。
             raise RuntimeError(f"防封号闸门熔断：今日验证码页面加载已达上限 {self.daily_page_limit} 次，请明日再试或手动清理台账 {self.ledger_path}")
@@ -265,7 +267,7 @@ class CaptchaFrequencyGuard:
         entry = self._load_ledger()
 
         # 额度耗尽时响亮熔断。
-        if entry["slide_submits"] >= self.daily_slide_limit:
+        if self.daily_slide_limit > 0 and entry["slide_submits"] >= self.daily_slide_limit:
 
             # 抛出熔断异常并说明原因与解除方式。
             raise RuntimeError(f"防封号闸门熔断：今日滑块提交已达上限 {self.daily_slide_limit} 次，请明日再试或手动清理台账 {self.ledger_path}")
@@ -414,20 +416,34 @@ class CdpBrowser:
             "--lang=zh-CN",
         ]
 
-        # 无头模式追加开关。
+        # 无头模式追加开关；有头模式使用独立前台窗口完成真实交互验证。
         if self.headless:
 
             # 追加新无头模式开关。
             launch_args.append("--headless=new")
 
+        # 无头模式先打开空白页，设置正常 UA 后再进入目标页面。
+        initial_url = "about:blank" if self.headless else url
+
         # 追加起始地址。
-        launch_args.append(url)
+        launch_args.append(initial_url)
 
         # 启动 Edge 子进程。
         self.process = subprocess.Popen(launch_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         # 轮询等待调试端点就绪并附着页面。
-        self._attach_page_target(url)
+        self._attach_page_target(initial_url)
+
+        # 无头模式移除 UA 中的 HeadlessChrome 标记，再执行首次目标导航。
+        if self.headless:
+
+            # 读取当前 UA 并替换无头标记。
+            current_ua = str(self.evaluate("navigator.userAgent") or "")
+            normal_ua = current_ua.replace("HeadlessChrome", "Chrome")
+            self._cmd("Network.setUserAgentOverride", userAgent=normal_ua)
+
+            # 在目标页首次加载前完成 UA 设置。
+            self._cmd("Page.navigate", url=url)
 
     def _attach_page_target(self, url):
         """
@@ -595,7 +611,7 @@ class CdpBrowser:
         # 执行截图命令并解码字节。
         return base64.b64decode(self._cmd("Page.captureScreenshot", **params).get("data", ""))
 
-    def mouse_move(self, x, y):
+    def mouse_move(self, x, y, buttons=0):
         """
         注入鼠标移动事件（可信事件）。
 
@@ -603,12 +619,14 @@ class CdpBrowser:
         :type x: float
         :param y: 视口纵坐标。
         :type y: float
+        :param buttons: 当前按下的按钮位图，拖动左键时传 1，普通移动默认 0。
+        :type buttons: int
         :return: None。
         :rtype: None
         """
 
         # 派发鼠标移动输入事件。
-        self._cmd("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, buttons=1)
+        self._cmd("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, buttons=buttons)
 
     def mouse_press(self, x, y):
         """
@@ -773,7 +791,10 @@ class AliyunCaptchaLoginFlow:
     # 定义登录成功后的跳转路径标记。
     SUCCESS_PATH_MARK = "/index.html"
 
-    def __init__(self, login_page_url, login_name, login_password, status_printer=None, edge_path=None, headless=False, guard_ledger_path=None):
+    # 真实提交使用亚像素级对齐容差。
+    ALIGN_TOLERANCE_PX = 0.75
+
+    def __init__(self, login_page_url, login_name, login_password, status_printer=None, edge_path=None, headless=False, guard_ledger_path=None, daily_page_limit=0, daily_slide_limit=0, min_slide_interval_sec=120.0):
 
         # 保存登录页地址。
         self.login_page_url = login_page_url
@@ -794,7 +815,21 @@ class AliyunCaptchaLoginFlow:
         self.headless = headless
 
         # 初始化防封闸门（台账默认落在 runtime 目录）。
-        self.guard = CaptchaFrequencyGuard(guard_ledger_path or os.path.join("runtime", "aliyun_captcha_guard.json"))
+        self.guard = CaptchaFrequencyGuard(
+            guard_ledger_path or os.path.join("runtime", "aliyun_captcha_guard.json"),
+            daily_page_limit=daily_page_limit,
+            daily_slide_limit=daily_slide_limit,
+            min_slide_interval_sec=min_slide_interval_sec,
+        )
+
+        # 保存最近一次缺口定位依据，供实测证据审查。
+        self.last_gap_detection = None
+
+        # 延迟加载第三路滑块模型识别器。
+        self.slide_ocr = None
+
+        # 每次登录最多补载一次官方验证码脚本。
+        self.sdk_fallback_attempted = False
 
     @classmethod
     def page_has_aliyun_captcha(cls, html_text):
@@ -833,6 +868,7 @@ class AliyunCaptchaLoginFlow:
             var handle = document.querySelector('#aliyunCaptcha-sliding-slider');
             var track = document.querySelector('#aliyunCaptcha-sliding-body');
             if (!bg || !piece || !handle || !track) { return {ok: false, reason: '弹窗元素不全'}; }
+            if (!bg.complete || !piece.complete || !bg.naturalWidth || !piece.naturalWidth) { return {ok: false, reason: '验证码图片未加载完成'}; }
             function rect(el) { var r = el.getBoundingClientRect(); return {x: r.x, y: r.y, w: r.width, h: r.height}; }
             return {
                 ok: true,
@@ -849,36 +885,68 @@ class AliyunCaptchaLoginFlow:
         # 执行探测脚本。
         return browser.evaluate(probe_js)
 
+    def _read_captcha_image(self, browser, element_id):
+        """
+        读取验证码图片的内嵌 PNG 字节。
+
+        :param browser: CDP 浏览器驱动器。
+        :type browser: CdpBrowser
+        :param element_id: 图片元素 ID。
+        :type element_id: str
+        :return: PNG 字节，非内嵌图片或读取失败返回 None。
+        :rtype: bytes | None
+        """
+
+        # 读取图片元素的内嵌地址，不重新请求验证码资源。
+        source = browser.evaluate(
+            "(function (id) {var image = document.querySelector('#' + id);"
+            "return image ? image.src : '';})(" + json.dumps(element_id) + ")"
+        )
+
+        # 校验内嵌 PNG 数据格式。
+        if not isinstance(source, str) or not source.startswith("data:image/png;base64,"):
+
+            # 返回不可识别结果。
+            return None
+
+        # 捕获图片解码异常。
+        try:
+
+            # 解码并返回原始图片字节。
+            return base64.b64decode(source.split(",", 1)[1])
+
+        # 图片内容损坏时返回空值。
+        except Exception:
+
+            # 返回不可识别结果。
+            return None
+
     def _detect_gap_x(self, browser, background_rect):
         """
-        依据背景图截图定位缺口横坐标。
+        根据缺口浅色填充区域与拼图外形定位拼图左缘目标。
 
-        定位期间临时隐藏拼图块避免其贴左缘的像素干扰边缘统计，截图后立即恢复显示。
+        缺口填充近似均匀浅色，与背景自然纹理不同；候选区域再与拼图透明
+        轮廓做形状匹配。结果按背景天然宽度换算为 DOM 相对 CSS 坐标。
 
         :param browser: CDP 浏览器驱动器。
         :type browser: CdpBrowser
         :param background_rect: 背景图区域。
         :type background_rect: Dict[str, float]
-        :return: 缺口目标横坐标（相对背景图左缘，CSS 像素），定位失败返回 None。
+        :return: 拼图图片左缘目标（相对背景图左缘，CSS 像素），失败返回 None。
         :rtype: Optional[float]
         """
 
-        # 临时隐藏拼图块（其初始位置叠在背景图左缘，会污染边缘密度）。
-        browser.evaluate("document.querySelector('#aliyunCaptcha-puzzle').style.visibility = 'hidden'")
+        # 读取同轮背景图与拼图原始字节。
+        background_bytes = self._read_captcha_image(browser, "aliyunCaptcha-img")
+        piece_bytes = self._read_captcha_image(browser, "aliyunCaptcha-puzzle")
 
-        # 捕获截图阶段异常并保证拼图块恢复显示。
-        try:
+        # 原始图片缺失时直接失败，不用不稳定截图结果提交验证码。
+        if not background_bytes or not piece_bytes:
 
-            # 截取背景图区域。
-            png_bytes = browser.screenshot_bytes(clip={"x": background_rect["x"], "y": background_rect["y"], "width": background_rect["w"], "height": background_rect["h"]})
+            # 返回定位失败。
+            return None
 
-        # 截图失败时恢复显示并返回定位失败。
-        finally:
-
-            # 恢复拼图块显示。
-            browser.evaluate("document.querySelector('#aliyunCaptcha-puzzle').style.visibility = 'visible'")
-
-        # 捕获图像处理依赖异常（缺 OpenCV 时降级）。
+        # 捕获图像识别异常。
         try:
 
             # 导入 OpenCV 模块。
@@ -887,62 +955,150 @@ class AliyunCaptchaLoginFlow:
             # 导入 NumPy 模块。
             import numpy as np
 
-        # 依赖缺失时返回定位失败。
+            # 解码背景图和带透明通道的拼图。
+            background_array = cv2.imdecode(np.frombuffer(background_bytes, np.uint8), cv2.IMREAD_COLOR)
+            piece_array = cv2.imdecode(np.frombuffer(piece_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+
+            # 校验图片尺寸与透明通道。
+            if background_array is None or piece_array is None or piece_array.ndim != 3 or piece_array.shape[2] != 4:
+
+                # 返回定位失败。
+                return None
+
+            # 提取拼图实际不透明轮廓。
+            alpha_mask = (piece_array[:, :, 3] > 16).astype(np.uint8) * 255
+            alpha_points = cv2.findNonZero(alpha_mask)
+
+            # 拼图透明内容为空时无法识别。
+            if alpha_points is None:
+
+                # 返回定位失败。
+                return None
+
+            # 读取拼图轮廓边界与主轮廓。
+            piece_x, piece_y, piece_w, piece_h = cv2.boundingRect(alpha_points)
+            piece_contours = cv2.findContours(alpha_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+
+            # 拼图主轮廓缺失时返回失败。
+            if not piece_contours:
+
+                # 返回定位失败。
+                return None
+
+            # 取面积最大的拼图轮廓作为形状基准。
+            piece_contour = max(piece_contours, key=cv2.contourArea)
+
+            # 备用识别只使用拼图透明外形，不把拼图内部风景纹理参与匹配。
+            background_edges = cv2.Canny(background_array, 80, 180)
+            piece_outline = cv2.Canny(alpha_mask[piece_y:piece_y + piece_h, piece_x:piece_x + piece_w], 50, 150)
+            outline_response = cv2.matchTemplate(background_edges, piece_outline, cv2.TM_CCOEFF_NORMED)
+            _, outline_score, _, outline_location = cv2.minMaxLoc(outline_response)
+            outline_target = float(outline_location[0] - piece_x)
+            if not 0 < outline_target <= background_array.shape[1] - piece_array.shape[1]:
+                outline_target = None
+
+            # 第三路使用滑块模型匹配裁剪后的真实拼图。
+            model_target = None
+            try:
+                encode_ok, crop_buffer = cv2.imencode(".png", piece_array[piece_y:piece_y + piece_h, piece_x:piece_x + piece_w])
+                if encode_ok:
+                    if self.slide_ocr is None:
+                        import ddddocr
+                        self.slide_ocr = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
+                    match_result = self.slide_ocr.slide_match(target_bytes=crop_buffer.tobytes(), background_bytes=background_bytes, simple_target=True)
+                    target_box = match_result.get("target") or []
+                    if len(target_box) == 4:
+                        candidate_target = float(target_box[0] - piece_x)
+                        if 0 < candidate_target <= background_array.shape[1] - piece_array.shape[1]:
+                            model_target = candidate_target
+            except Exception:
+                model_target = None
+
+            # 提取近似均匀的浅色区域，排除大部分自然风景纹理。
+            channel_range = background_array.max(axis=2).astype(np.int16) - background_array.min(axis=2).astype(np.int16)
+            channel_mean = background_array.mean(axis=2)
+            light_mask = ((channel_range < 30) & (channel_mean > 160)).astype(np.uint8)
+
+            # 查找浅色区域的连通块及几何边界。
+            component_count, labels, stats, _ = cv2.connectedComponentsWithStats(light_mask, 8)
+            candidates = []
+
+            # 遍历候选区域并按拼图形状相似度排序。
+            for component_index in range(1, component_count):
+
+                # 读取候选区域边界与面积。
+                gap_x, gap_y, gap_w, gap_h, gap_area = stats[component_index]
+
+                # 过滤与拼图尺寸明显不符或面积过小的区域。
+                if not (piece_w * 0.55 <= gap_w <= piece_w * 1.5 and piece_h * 0.55 <= gap_h <= piece_h * 1.5):
+                    continue
+                if gap_area < piece_w * piece_h * 0.2:
+                    continue
+
+                # 提取当前候选的独立轮廓。
+                component_mask = (labels[gap_y:gap_y + gap_h, gap_x:gap_x + gap_w] == component_index).astype(np.uint8) * 255
+                component_contours = cv2.findContours(component_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+                if not component_contours:
+                    continue
+
+                # 计算候选轮廓与拼图轮廓的相似度。
+                component_contour = max(component_contours, key=cv2.contourArea)
+                shape_score = cv2.matchShapes(piece_contour, component_contour, cv2.CONTOURS_MATCH_I1, 0.0)
+
+                # 浅色填充位于描边内侧，换算到拼图外轮廓左缘。
+                outline_offset = max(2, int(round(piece_w * 0.06)))
+                piece_left_natural = float(gap_x - outline_offset - piece_x)
+
+                # 保存合法候选。
+                if 0 < piece_left_natural <= background_array.shape[1] - piece_array.shape[1]:
+                    candidates.append((shape_score, piece_left_natural, [int(gap_x), int(gap_y), int(gap_w), int(gap_h)]))
+
+            # 取形状最相似的浅色候选。
+            candidates.sort(key=lambda item: item[0])
+            light_candidate = candidates[0] if candidates and candidates[0][0] <= 0.6 else None
+
+            # 高相似浅色轮廓优先，弱候选必须与模型或纯外形结果相互印证。
+            if light_candidate and light_candidate[0] <= 0.15:
+                shape_score, piece_left_natural, light_box = light_candidate
+                detection_method = "light_shape_strong"
+            elif light_candidate and model_target is not None and abs(light_candidate[1] - model_target) <= 10.0:
+                shape_score, piece_left_natural, light_box = light_candidate
+                detection_method = "light_model_consensus"
+            elif light_candidate and outline_target is not None and abs(light_candidate[1] - outline_target) <= 10.0:
+                shape_score, piece_left_natural, light_box = light_candidate
+                detection_method = "light_outline_consensus"
+            elif light_candidate and light_candidate[0] > 0.3 and model_target is not None:
+                shape_score = light_candidate[0]
+                piece_left_natural = model_target
+                light_box = light_candidate[2]
+                detection_method = "model_after_weak_light"
+            elif not light_candidate and model_target is not None:
+                shape_score = None
+                piece_left_natural = model_target
+                light_box = []
+                detection_method = "slide_model"
+            elif not light_candidate and outline_target is not None and outline_score >= 0.12:
+                shape_score = None
+                piece_left_natural = outline_target
+                light_box = []
+                detection_method = "alpha_outline"
+            else:
+                return None
+
+            # 记录可审查的定位依据。
+            self.last_gap_detection = {"method": detection_method, "light_box": light_box, "shape_score": shape_score, "outline_score": outline_score, "model_target": model_target, "piece_left_natural": piece_left_natural}
+
+            # 按背景图天然像素与 CSS 宽度比例换算目标。
+            css_scale = float(background_rect["w"]) / float(background_array.shape[1])
+
+            # 返回与 DOM piece_offset 同一坐标系的目标位置。
+            return piece_left_natural * css_scale
+
+        # 任何识别异常均不提交本轮验证码。
         except Exception:
 
             # 返回定位失败。
             return None
-
-        # 解码背景截图。
-        background_array = cv2.imdecode(np.frombuffer(png_bytes, np.uint8), cv2.IMREAD_COLOR)
-
-        # 解码失败时返回定位失败。
-        if background_array is None:
-
-            # 返回定位失败。
-            return None
-
-        # 读取截图实际像素宽度。
-        png_width = int(background_array.shape[1])
-
-        # 计算截图像素与 CSS 像素的缩放比（高分屏设备像素比补偿）。
-        scale_ratio = float(png_width) / float(background_rect["w"] or png_width)
-
-        # 转换灰度图。
-        gray_image = cv2.cvtColor(background_array, cv2.COLOR_BGR2GRAY)
-
-        # 提取边缘。
-        edge_image = cv2.Canny(gray_image, 80, 180)
-
-        # 按列统计边缘密度。
-        column_density = edge_image.mean(axis=0)
-
-        # 计算密度阈值（全图均值的两倍）。
-        density_threshold = column_density.mean() * 2.0
-
-        # 收集高密度候选列并归一化为 CSS 像素坐标。
-        hot_columns = [index / scale_ratio for index, density in enumerate(column_density) if density > density_threshold]
-
-        # 无候选列时返回定位失败。
-        if not hot_columns:
-
-            # 返回定位失败。
-            return None
-
-        # 过滤左右边界与拼图块初始区（缺口不会贴边也不会落在首尾）。
-        usable_columns = [column_x for column_x in hot_columns if background_rect["w"] * 0.15 < column_x < background_rect["w"] * 0.92]
-
-        # 无可用候选时回退原始候选。
-        if not usable_columns:
-
-            # 回退使用全部候选列。
-            usable_columns = hot_columns
-
-        # 取候选列簇的质心作为缺口中心。
-        gap_center_x = float(sum(usable_columns) / len(usable_columns))
-
-        # 返回缺口目标横坐标。
-        return gap_center_x
 
     def _wait_captcha_popup(self, browser, timeout_sec=20.0):
         """
@@ -962,6 +1118,13 @@ class AliyunCaptchaLoginFlow:
 
         # 轮询探测弹窗。
         while time.time() < deadline:
+
+            # 预校验已过关但实例未就绪时，等待实例并调用页面官方 show()。
+            browser.evaluate(
+                "(function(){var error=document.querySelector('#errorinfo');"
+                "if(error && error.textContent.indexOf('验证码尚未加载完成') !== -1 && window.captchaInstance){"
+                "error.textContent='';window.captchaInstance.show();}})()"
+            )
 
             # 执行弹窗探测。
             probe_result = self._probe_captcha_dom(browser)
@@ -1011,12 +1174,25 @@ class AliyunCaptchaLoginFlow:
                 # 写入 PNG 字节。
                 file_obj.write(png_bytes)
 
+            # 同轮原始图片一并留证，供离线复核识别坐标。
+            for image_name, element_id in (("background", "aliyunCaptcha-img"), ("piece", "aliyunCaptcha-puzzle")):
+                image_bytes = self._read_captcha_image(browser, element_id)
+                if image_bytes:
+                    with open(os.path.join("runtime", f"aliyun_fail_{evidence_tag}_{timestamp_mark}_{image_name}.png"), "wb") as image_file:
+                        image_file.write(image_bytes)
+
             # 读取页面状态快照。
             page_state = browser.evaluate(
                 "(function () {"
                 "  return {url: window.location.href,"
                 "    errorinfo: (document.querySelector('#errorinfo') || {}).textContent || '',"
                 "    popup_visible: !!document.querySelector('#aliyunCaptcha-window-popup.window-show'),"
+                "    user_agent: navigator.userAgent,"
+                "    webdriver: navigator.webdriver,"
+                "    login_responses: window.__ddiLoginResponses || [],"
+                "    form_state: {ready: document.readyState, jquery_ready: !!(window.jQuery && window.jQuery.isReady),"
+                "      init_captcha: typeof window.initAliyunCaptcha, captcha_instance: !!window.captchaInstance,"
+                "      name_input: !!document.querySelector('#loginName'), password_input: !!document.querySelector('#loginPwd')},"
                 "    title: document.title};"
                 "})()"
             )
@@ -1036,6 +1212,72 @@ class AliyunCaptchaLoginFlow:
             # 忽略取证异常。
             pass
 
+    def _load_official_captcha_sdk(self, browser):
+        """
+        在官方 CDN 脚本加载缓慢时补载同一份公开验证码代码。
+
+        :param browser: CDP 浏览器驱动器。
+        :type browser: CdpBrowser
+        :return: 官方初始化函数是否已就绪。
+        :rtype: bool
+        """
+
+        # 已加载或已补载过时不重复请求。
+        if self.sdk_fallback_attempted or browser.evaluate("typeof window.initAliyunCaptcha === 'function'"):
+
+            # 返回当前加载状态。
+            return bool(browser.evaluate("typeof window.initAliyunCaptcha === 'function'"))
+
+        # 标记本轮已尝试补载。
+        self.sdk_fallback_attempted = True
+        sdk_url = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"
+
+        # 捕获官方脚本下载与注入异常。
+        try:
+
+            # 输出补载状态。
+            self.status_printer("官方验证码脚本加载缓慢，使用阿里官方源码补载")
+
+            # 直连官方 CDN 下载公开脚本，携带业务页 Referer。
+            request = urllib.request.Request(sdk_url, headers={"Referer": self.login_page_url})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=20) as response:
+                sdk_source = response.read().decode("utf-8")
+            self.status_printer(f"官方验证码源码下载完成，大小 {len(sdk_source)} 字符")
+
+            # 校验响应确为预期验证码脚本。
+            if len(sdk_source) < 10000 or "initAliyunCaptcha" not in sdk_source:
+
+                # 返回补载失败。
+                return False
+
+            # 注入时保留官方脚本地址，供 SDK 推导自身资源路径。
+            injection_js = """
+            (function (source, officialUrl) {
+                var descriptor = Object.getOwnPropertyDescriptor(document, 'currentScript');
+                try {
+                    Object.defineProperty(document, 'currentScript', {configurable: true, value: {src: officialUrl}});
+                    var script = document.createElement('script');
+                    script.textContent = source;
+                    (document.head || document.documentElement).appendChild(script);
+                } finally {
+                    if (descriptor) { Object.defineProperty(document, 'currentScript', descriptor); }
+                    else { delete document.currentScript; }
+                }
+                return typeof window.initAliyunCaptcha === 'function';
+            })(""" + json.dumps(sdk_source) + ", " + json.dumps(sdk_url) + ")"
+
+            # 执行补载并返回初始化函数状态。
+            injected = bool(browser.evaluate(injection_js))
+            self.status_printer(f"官方验证码源码补载{'完成' if injected else '未完成'}")
+            return injected
+
+        # 补载失败时保留原页面等待流程。
+        except Exception:
+
+            # 返回补载失败。
+            return False
+
     def _fill_and_submit(self, browser):
         """
         填写账号密码并点击登录触发预校验。
@@ -1048,7 +1290,8 @@ class AliyunCaptchaLoginFlow:
         """
 
         # 轮询等待表单就绪（页面加载慢或被风控插页时留足余量）。
-        deadline = time.time() + 8.0
+        deadline = time.time() + 60.0
+        sdk_fallback_time = time.time() + 10.0
 
         # 初始化表单就绪标记。
         form_ready = False
@@ -1059,7 +1302,9 @@ class AliyunCaptchaLoginFlow:
             # 校验表单元素存在性。
             form_ready = browser.evaluate(
                 "(function () {"
-                "  return !!(document.querySelector('#loginName') && document.querySelector('#loginPwd'));"
+                "  var n = document.querySelector('#loginName, input[name=\"loginName\"], input[placeholder=\"登录账号\"]');"
+                "  var p = document.querySelector('#loginPwd, input[name=\"loginPwd\"], input[type=\"password\"]');"
+                "  return !!(n && p && window.jQuery && window.jQuery.isReady && typeof window.initAliyunCaptcha === 'function');"
                 "})()"
             )
 
@@ -1068,6 +1313,10 @@ class AliyunCaptchaLoginFlow:
 
                 # 跳出轮询。
                 break
+
+            # 官方脚本超过 10 秒未加载时补载一次。
+            if time.time() >= sdk_fallback_time:
+                self._load_official_captcha_sdk(browser)
 
             # 短歇后重试。
             time.sleep(0.5)
@@ -1079,13 +1328,14 @@ class AliyunCaptchaLoginFlow:
             self._capture_failure_evidence(browser, "form_missing")
 
             # 抛出表单缺失异常。
-            raise RuntimeError("登录页表单元素缺失（#loginName / #loginPwd）")
+            raise RuntimeError("登录页账号或密码输入框未就绪")
 
         # 填写账号与密码并派发输入事件（触发站点可能的监听）。
-        browser.evaluate(
+        fill_result = browser.evaluate(
             "(function (name, pwd) {"
-            "  var n = document.querySelector('#loginName');"
-            "  var p = document.querySelector('#loginPwd');"
+            "  var n = document.querySelector('#loginName, input[name=\"loginName\"], input[placeholder=\"登录账号\"]');"
+            "  var p = document.querySelector('#loginPwd, input[name=\"loginPwd\"], input[type=\"password\"]');"
+            "  if (!n || !p) { return false; }"
             "  n.value = name; p.value = pwd;"
             "  n.dispatchEvent(new Event('input', {bubbles: true}));"
             "  p.dispatchEvent(new Event('input', {bubbles: true}));"
@@ -1093,10 +1343,17 @@ class AliyunCaptchaLoginFlow:
             "})(" + json.dumps(self.login_name) + ", " + json.dumps(self.login_password) + ")"
         )
 
+        # 填写失败时立即终止，不点击一个空表单。
+        if not fill_result:
+
+            # 抛出表单填写异常。
+            raise RuntimeError("登录账号或密码输入框写入失败")
+
         # 定位登录提交按钮。
         submit_rect = browser.evaluate(
             "(function () {"
-            "  var b = document.querySelector('#form button[type=submit], #form input[type=submit], .session-login__form button');"
+            "  var b = document.querySelector('#form button[type=submit], #form input[type=submit], .session-login__form button, button[type=submit], input[type=submit]');"
+            "  if (!b) { b = Array.prototype.find.call(document.querySelectorAll('button'), function (item) { return item.textContent.indexOf('登录') !== -1; }); }"
             "  if (!b) { return null; }"
             "  var r = b.getBoundingClientRect();"
             "  return {x: r.x + r.width / 2, y: r.y + r.height / 2};"
@@ -1126,6 +1383,48 @@ class AliyunCaptchaLoginFlow:
 
         # 释放鼠标完成点击。
         browser.mouse_release(submit_rect["x"], submit_rect["y"])
+
+        # 等待点击触发预校验；无响应时才调用页面原生表单提交，避免重复请求。
+        time.sleep(0.8)
+        request_observed = browser.evaluate(
+            "(window.__ddiLoginPending > 0) || (window.__ddiLoginResponses || []).some(function (item) { return String(item.url).indexOf('/user/login/check') !== -1; })"
+        )
+        if not request_observed:
+
+            # 使用页面自身 submit 处理器触发同一条预校验链路。
+            browser.evaluate("document.querySelector('#form').requestSubmit()")
+
+    def _build_trajectory_engine(self):
+        """
+        优先使用真人轨迹模板，模板缺失或损坏时回退通用仿人轨迹。
+
+        :return: 闭环控制器使用的轨迹引擎。
+        :rtype: HumanTrajectoryEngine
+        """
+
+        # 导入路径与打包运行标识。
+        from pathlib import Path
+        import sys
+
+        # 打包后读取内嵌模板，源码运行读取 tools 目录。
+        if getattr(sys, "frozen", False):
+            template_path = Path(getattr(sys, "_MEIPASS", "")) / "human_slide_trail.json"
+        else:
+            template_path = Path(__file__).resolve().parents[1] / "tools" / "human_slide_trail.json"
+
+        # 捕获模板读取异常。
+        try:
+
+            # 读取模板并构建轨迹引擎。
+            with open(template_path, "r", encoding="utf-8") as template_file:
+                template_data = json.load(template_file)
+            return TemplateTrajectoryEngine(template_data)
+
+        # 模板不可用时使用通用轨迹。
+        except Exception:
+
+            # 返回通用仿人轨迹引擎。
+            return HumanTrajectoryEngine()
 
     def _read_piece_x(self, browser):
         """
@@ -1228,11 +1527,34 @@ class AliyunCaptchaLoginFlow:
             # 打开登录页。
             browser.start(self.login_page_url)
 
+            # 使用 CDP 注入可信鼠标事件。
+            mouse = browser
+
             # 输出阶段状态。
             self.status_printer("登录页已打开，填写表单并触发预校验")
 
             # 人手节奏等待页面稳定。
             time.sleep(1.2)
+
+            # 记录本轮开始前已有的会话令牌，后续只接受本轮新签发的令牌。
+            initial_flow_tokens = {
+                str(item.get("value") or "")
+                for item in browser.get_cookies([self.login_page_url])
+                if item.get("name") == "FLOW_TOKEN" and item.get("value")
+            }
+
+            # 安装只读响应观察器，不记录密码、验证码参数或令牌内容。
+            browser.evaluate(
+                "(function(){window.__ddiLoginResponses=[];window.__ddiLoginPending=0;"
+                "var open=XMLHttpRequest.prototype.open;var send=XMLHttpRequest.prototype.send;"
+                "XMLHttpRequest.prototype.open=function(method,url){this.__ddiUrl=url;return open.apply(this,arguments);};"
+                "XMLHttpRequest.prototype.send=function(){var xhr=this;if(String(xhr.__ddiUrl||'').indexOf('/user/login')!==-1){window.__ddiLoginPending++;}"
+                "this.addEventListener('loadend',function(){"
+                "if(String(xhr.__ddiUrl||'').indexOf('/user/login')!==-1){window.__ddiLoginPending--;"
+                "var body={};try{body=JSON.parse(xhr.responseText||'{}');}catch(e){}"
+                "window.__ddiLoginResponses.push({url:xhr.__ddiUrl,status:xhr.status,success:body.success,msg:body.msg||'',token_present:!!(body.data&&body.data.token)});"
+                "}});return send.apply(this,arguments);};})()"
+            )
 
             # 填表并点击登录。
             self._fill_and_submit(browser)
@@ -1252,23 +1574,17 @@ class AliyunCaptchaLoginFlow:
                 # 抛出背景图缺失异常。
                 raise RuntimeError("滑块弹窗内未探测到背景图")
 
-            # 定位缺口横坐标。
-            gap_x = self._detect_gap_x(browser, background_rect)
+            # 定位拼图左缘目标（与 DOM 的 piece_offset 使用同一相对坐标系）。
+            piece_target_x = self._detect_gap_x(browser, background_rect)
 
             # 缺口定位失败时响亮报错。
-            if gap_x is None:
+            if piece_target_x is None:
+
+                # 保存本轮原始图片与弹窗现场。
+                self._capture_failure_evidence(browser, "gap_detection")
 
                 # 抛出缺口定位失败异常。
-                raise RuntimeError("缺口定位失败（截图或识别异常）")
-
-            # 输出缺口坐标。
-            self.status_printer(f"缺口定位 中心 x={gap_x:.1f}px")
-
-            # 读取拼图块宽度。
-            piece_width = float(popup_probe["piece"]["w"])
-
-            # 换算拼图块左缘目标位置（缺口质心为中心坐标，左缘目标需左移半个拼图宽）。
-            piece_target_x = gap_x - piece_width / 2.0
+                raise RuntimeError("缺口定位失败（原始图片读取或轮廓匹配异常）")
 
             # 输出左缘目标坐标。
             self.status_printer(f"拼图块左缘目标 x={piece_target_x:.1f}px")
@@ -1300,13 +1616,11 @@ class AliyunCaptchaLoginFlow:
             # 记录滑块提交。
             self.guard.record_slide_submit()
 
-            # 初始化累计计划时刻（绝对时间调度基准）。
+            # 使用绝对时间调度，吸收 CDP 往返耗时，避免实际拖动越来越慢。
             planned_elapsed_ms = 0.0
-
-            # 记录拖动起始时刻。
             drag_start_monotonic = time.monotonic()
 
-            # 定义单步执行回调（按计划时刻表派发可信移动事件并吸收网络往返漂移）。
+            # 定义单步执行回调（按碎片实测位置闭环修正，不假定固定速度映射）。
             def on_step(pointer_x, dy_step, dt_ms):
                 """
                 执行单步鼠标派发。
@@ -1321,19 +1635,15 @@ class AliyunCaptchaLoginFlow:
                 :rtype: None
                 """
 
-                # 声明引用外层作用域的累计计划时刻。
+                # 声明并推进累计计划时刻。
                 nonlocal planned_elapsed_ms
-
-                # 推进累计计划时刻。
                 planned_elapsed_ms += dt_ms
 
                 # 派发可信移动事件。
-                browser.mouse_move(press_x + pointer_x, press_y + dy_step)
+                mouse.mouse_move(press_x + pointer_x, press_y + dy_step, buttons=1)
 
-                # 计算计划时刻与实际耗时的差值（吸收 CDP 往返漂移）。
+                # 仅当计划领先于实际耗时才等待。
                 drift_ms = planned_elapsed_ms - (time.monotonic() - drag_start_monotonic) * 1000.0
-
-                # 按人手节奏休眠（仅在计划领先于实际时等待）。
                 time.sleep(max(0.004, drift_ms / 1000.0))
 
             # 定义拼图位置测量回调（读取页面实时几何）。
@@ -1346,6 +1656,9 @@ class AliyunCaptchaLoginFlow:
                 :return: 拼图块横坐标。
                 :rtype: float
                 """
+
+                # 给浏览器留出固定渲染时间，避免后台标签的帧回调永不返回。
+                time.sleep(0.02)
 
                 # 读取拼图位置。
                 piece_x_value = self._read_piece_x(browser)
@@ -1366,34 +1679,53 @@ class AliyunCaptchaLoginFlow:
             measure_piece_x.last_known = initial_piece_x
 
             # 先把鼠标移到滑块按钮附近（贴近真人取位）。
-            browser.mouse_move(press_x - 14, press_y + 7)
+            mouse.mouse_move(press_x - 14, press_y + 7)
 
             # 短歇后移动到按钮中心。
             time.sleep(0.16)
 
             # 移动到按钮中心。
-            browser.mouse_move(press_x, press_y)
+            mouse.mouse_move(press_x, press_y)
 
             # 按下滑块按钮。
-            browser.mouse_press(press_x, press_y)
+            mouse.mouse_press(press_x, press_y)
 
-            # 人手节奏停顿（起手迟滞，时长随机化）。
+            # 人手节奏停顿（起手迟滞随机化）。
             time.sleep(0.17 + random.uniform(0.0, 0.16))
 
             # 执行闭环拖动（派发与测量共用主循环，保证所见即所拖；目标为拼图块左缘位置）。
-            drag_result = ClosedLoopController(HumanTrajectoryEngine(), float(piece_target_x), measure_piece_x, slider_max=float(slider_max), seed=None).run(on_step=on_step, initial_piece_x=float(initial_piece_x))
+            drag_result = ClosedLoopController(self._build_trajectory_engine(), float(piece_target_x), measure_piece_x, slider_max=float(slider_max), tolerance_px=self.ALIGN_TOLERANCE_PX, seed=None).run(on_step=on_step, initial_piece_x=float(initial_piece_x))
+
+            # 松手前重新读取碎片位置，禁止把控制器自报结果当作真实对齐。
+            final_piece_x = self._read_piece_x(browser)
+            final_error = abs(float(piece_target_x) - float(final_piece_x)) if final_piece_x is not None else float("inf")
 
             # 输出拖动结果。
-            self.status_printer(f"拖动完成：步数 {len(drag_result.steps)}，最终误差 {drag_result.final_error:.1f}px")
+            self.status_printer(f"拖动完成：步数 {len(drag_result.steps)}，实测误差 {final_error:.1f}px")
 
-            # 凝视停顿后释放按钮（时长随机化）。
+            # 未实测对齐时保留现场并终止本轮，绝不松开滑块提交错误坐标。
+            if not drag_result.success or not drag_result.pointer_path or final_error > self.ALIGN_TOLERANCE_PX:
+
+                # 保存未对齐现场。
+                self._capture_failure_evidence(browser, "not_aligned")
+
+                # 响亮报告真实误差。
+                raise RuntimeError(f"滑块未实测对齐，误差 {final_error:.1f}px，本轮未松手提交")
+
+            # 留存松手前真实对齐画面。
+            os.makedirs("runtime", exist_ok=True)
+            aligned_stamp = time.strftime("%H%M%S")
+            with open(os.path.join("runtime", f"aliyun_aligned_{aligned_stamp}.png"), "wb") as image_file:
+                image_file.write(browser.screenshot_bytes())
+            with open(os.path.join("runtime", f"aliyun_aligned_{aligned_stamp}.json"), "w", encoding="utf-8") as state_file:
+                json.dump({"target_piece_x": piece_target_x, "actual_piece_x": final_piece_x, "error_px": final_error, "pointer_offset": drag_result.pointer_path[-1], "detection": self.last_gap_detection}, state_file, ensure_ascii=False, indent=2)
+
+            # 凝视停顿后在当前手柄位置释放按钮。
             time.sleep(0.2 + random.uniform(0.0, 0.2))
-
-            # 释放滑块按钮。
-            browser.mouse_release(press_x + drag_result.pointer_path[-1], press_y)
+            mouse.mouse_release(press_x + drag_result.pointer_path[-1], press_y)
 
             # 等待登录结果（页面回调自动提交正式登录）。
-            login_success = self._wait_login_result(browser)
+            login_success = self._wait_login_result(browser, excluded_flow_tokens=initial_flow_tokens)
 
             # 输出登录判定结果。
             self.status_printer(f"登录判定：{'成功' if login_success else '未通过'}")
@@ -1422,17 +1754,24 @@ class AliyunCaptchaLoginFlow:
             # 关闭浏览器并清理临时配置。
             browser.close()
 
-    def _wait_login_result(self, browser, timeout_sec=18.0):
+    def _wait_login_result(self, browser, timeout_sec=18.0, excluded_flow_tokens=None):
         """
-        等待正式登录结果（页面跳转或会话 Cookie 出现）。
+        等待正式登录后的首页跳转与本轮新签发会话令牌。
+
+        预校验接口的 success=true 不代表验证码或正式登录成功，不参与判定。
 
         :param browser: CDP 浏览器驱动器。
         :type browser: CdpBrowser
         :param timeout_sec: 等待超时（秒）。
         :type timeout_sec: float
+        :param excluded_flow_tokens: 本轮开始前已经存在的令牌值。
+        :type excluded_flow_tokens: set[str] | None
         :return: 登录是否成功。
         :rtype: bool
         """
+
+        # 初始化本轮开始前的旧令牌集合。
+        old_tokens = excluded_flow_tokens or set()
 
         # 计算等待截止时刻。
         deadline = time.time() + timeout_sec
@@ -1443,20 +1782,19 @@ class AliyunCaptchaLoginFlow:
             # 捕获页面状态读取异常（跳转瞬间可能求值失败）。
             try:
 
-                # 读取当前路径。
+                # 读取当前路径与站点 Cookie。
                 current_path = str(browser.evaluate("window.location.pathname") or "")
-
-                # 命中成功跳转路径即判定成功。
-                if self.SUCCESS_PATH_MARK in current_path:
-
-                    # 判定登录成功。
-                    return True
-
-                # 读取站点会话 Cookie（JSESSIONID 或相似会话键）。
                 cookies = browser.get_cookies([self.login_page_url])
 
-                # 存在会话 Cookie 且页面离开登录页即判定成功。
-                if cookies and current_path not in ("", "/user/login.html"):
+                # 提取非本轮旧值的 FLOW_TOKEN。
+                fresh_tokens = {
+                    str(item.get("value") or "")
+                    for item in cookies
+                    if item.get("name") == "FLOW_TOKEN" and item.get("value") and str(item.get("value")) not in old_tokens
+                }
+
+                # 首页跳转与新会话令牌同时成立才判定成功。
+                if self.SUCCESS_PATH_MARK in current_path and fresh_tokens:
 
                     # 判定登录成功。
                     return True

@@ -10,7 +10,7 @@
 import unittest
 
 # 导入轨迹引擎模块。
-from ddi_framework.human_trajectory import ClosedLoopController, HumanTrajectoryEngine, TrajectoryMetrics, VariableSpeedMapping
+from ddi_framework.human_trajectory import ClosedLoopController, HumanTrajectoryEngine, TemplateTrajectoryEngine, TrajectoryMetrics, VariableSpeedMapping
 
 
 class VariableSpeedMappingTest(unittest.TestCase):
@@ -286,6 +286,49 @@ class ClosedLoopControllerTest(unittest.TestCase):
 
         # 断言闭环轨迹非匀速。
         self.assertGreater(TrajectoryMetrics.speed_cv(result.steps), 0.3, "闭环轨迹疑似匀速")
+
+
+class FineAlignmentGainTest(unittest.TestCase):
+    """收敛段异常增益回归测试。"""
+
+    def test_single_speed_spike_does_not_stall_alignment(self):
+        """一次异常高增益不得让后续微步停滞。"""
+
+        controller = ClosedLoopController(HumanTrajectoryEngine(seed=1), 100.0, lambda pointer: pointer * 0.8)
+        steps = []
+        pointer_path = [0.0]
+        piece_path = [0.0]
+
+        controller._run_fine_alignment(steps, pointer_path, piece_path, 0.0, 0.0, 1000.0, 0.0)
+
+        self.assertLessEqual(abs(100.0 - piece_path[-1]), controller.tolerance_px)
+        self.assertLessEqual(len(steps), 300)
+
+
+class TemplateTrajectoryEngineTest(unittest.TestCase):
+    """真人模板轨迹的位移、节奏与纵向往复测试。"""
+
+    def test_template_scales_distance_without_copying_piece_position(self):
+        """模板只缩放手柄轨迹，并保留真人时间与纵向移动。"""
+
+        template = {
+            "distance_px": 100.0,
+            "events": [
+                {"t": 90, "type": "pointerdown", "x": 10.0, "y": 20.0},
+                {"t": 90, "type": "pointermove", "x": 10.0, "y": 20.0},
+                {"t": 140, "type": "pointermove", "x": 40.0, "y": 22.0},
+                {"t": 260, "type": "pointermove", "x": 110.0, "y": 18.0},
+                {"t": 300, "type": "pointerup", "x": 110.0, "y": 18.0},
+            ],
+        }
+
+        plan = TemplateTrajectoryEngine(template).build_drag(50.0)
+
+        self.assertEqual(plan.leading_pause_ms, 90.0)
+        self.assertEqual([step.dt_ms for step in plan.steps], [50.0, 120.0])
+        self.assertAlmostEqual(sum(step.dx for step in plan.steps), 50.0)
+        self.assertEqual(sum(step.dy for step in plan.steps), -2.0)
+        self.assertEqual(plan.duration_ms, 260.0)
 
 
 if __name__ == "__main__":

@@ -212,6 +212,16 @@ class CaptchaFrequencyGuardTest(unittest.TestCase):
             # 尝试越过额度校验。
             guard.ensure_page_load_allowed()
 
+    def test_zero_disables_daily_hard_limit(self):
+        """未配置每日上限时只保留间隔保护，不按次数熔断。"""
+
+        guard = CaptchaFrequencyGuard(self.ledger_path, daily_page_limit=0, daily_slide_limit=0, min_slide_interval_sec=0.0)
+        guard.record_page_load()
+        guard.record_slide_submit()
+
+        guard.ensure_page_load_allowed()
+        guard.ensure_slide_allowed()
+
 
 if __name__ == "__main__":
 
