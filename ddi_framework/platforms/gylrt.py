@@ -120,6 +120,7 @@ STOCK_HEADERS = [
 DATA_TYPE_HEADERS = {
     "购进流向": PURCHASE_HEADERS,
     "配送流向": DELIVERY_HEADERS,
+    "纯销流向": DELIVERY_HEADERS,
     "库存": STOCK_HEADERS,
 }
 
@@ -511,14 +512,14 @@ class GylrtPlatform(BasePlatform):
         # 查询库存数据。
         if data_type == "库存":
 
-            # 查询库存业务数据。
-            rows = self.query_paginated_rows(data_type, start_date, end_date)
+            # 查询库存业务数据并按商业归属过滤。
+            rows = self.filter_rows_by_company(self.query_paginated_rows(data_type, start_date, end_date))
 
             # 返回库存查询结果。
             return {"rows": rows, "headers": self.build_output_headers(data_type, rows)}
 
-        # 查询采购销售混合数据。
-        rows = self.query_paginated_rows(data_type, start_date, end_date)
+        # 查询采购销售混合数据并按商业归属过滤。
+        rows = self.filter_rows_by_company(self.query_paginated_rows(data_type, start_date, end_date))
 
         # 返回拆分后的流向数据与表头。
         return {"rows": rows, "headers": self.build_output_headers(data_type, rows)}
@@ -705,6 +706,42 @@ class GylrtPlatform(BasePlatform):
 
         # 返回去除首尾空白的单据类型。
         return str(bill_type or "").strip()
+
+
+    def filter_rows_by_company(self, rows):
+        """
+        按账号配置的归属字段过滤本商业记录。
+
+        共用账号商业在账号配置中声明「归属过滤字段」与「归属过滤值」，
+        服务端返回全体系混合数据时按字段取值精确匹配保留本商业记录；
+        未配置归属过滤字段的商业保持全量记录不变。
+
+        :param rows: 服务端返回的全部原始记录。
+        :type rows: list[dict]
+        :return: 本商业归属的记录列表。
+        :rtype: list[dict]
+        """
+
+        # 读取账号配置的归属过滤字段。
+        filter_field = str(self.account.get("归属过滤字段") or "").strip()
+
+        # 判断未配置归属过滤字段时返回全部记录。
+        if not filter_field:
+
+            # 返回全部原始记录。
+            return rows
+
+        # 读取账号配置的归属过滤取值。
+        filter_value = str(self.account.get("归属过滤值") or "").strip()
+
+        # 按归属取值精确匹配过滤。
+        filtered_rows = [row for row in rows if str(row.get(filter_field, "") or "").strip() == filter_value]
+
+        # 打印归属过滤结果日志。
+        self.ph.success(self.ph.join(self.ph.kv("归属过滤字段", filter_field, "cyan"), self.ph.kv("归属取值", filter_value, "cyan"), self.ph.kv("服务端总行数", len(rows), "cyan"), self.ph.kv("本商业归属行数", len(filtered_rows), "green")))
+
+        # 返回过滤后的记录。
+        return filtered_rows
 
 
     def resolve_query_dates(self, data_type, start_date, end_date):
