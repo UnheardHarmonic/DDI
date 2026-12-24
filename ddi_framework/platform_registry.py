@@ -239,6 +239,8 @@ from ddi_framework.platforms.gysx import GysxPlatform
 # 导入国药控股常州流向系统平台适配器。
 from ddi_framework.platforms.sinopharmcz import SinopharmczPlatform
 
+# 导入国药集团临汾企业管理系统平台适配器。
+from ddi_framework.platforms.gylf import GylfPlatform
 
 
 # 配置平台标识与平台适配器类的映射关系。
@@ -336,6 +338,8 @@ PLATFORM_REGISTRY = {
     "gysx": GysxPlatform,
     # 注册国药控股常州流向系统平台适配器。
     "sinopharmcz": SinopharmczPlatform,
+    # 注册国药集团临汾企业管理系统平台适配器。
+    "gylf": GylfPlatform,
 }
 
 
