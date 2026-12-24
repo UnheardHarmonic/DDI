@@ -127,6 +127,7 @@ _LAZY_PLATFORM_EXPORTS = {
     "IntePlatform": ("inte", "IntePlatform"),
     "YuboPlatform": ("yubo", "YuboPlatform"),
     "SxgdmPlatform": ("sxgdm", "SxgdmPlatform"),
+    "SinopharmHnLiuxPlatform": ("sinopharm_hn_liux", "SinopharmHnLiuxPlatform"),
 }
 
 # 定义公共服务兼容懒加载映射。

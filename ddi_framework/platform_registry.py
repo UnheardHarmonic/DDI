@@ -224,6 +224,12 @@ from ddi_framework.platforms.milun import MilunPlatform
 # 导入天济协同平台适配器。
 from ddi_framework.platforms.tianji import TianjiPlatform
 
+# 导入国药河南流向系统平台适配器。
+from ddi_framework.platforms.sinopharm_hn_liux import SinopharmHnLiuxPlatform
+
+# 导入保定康平数据港云商平台适配器。
+from ddi_framework.platforms.bdkp import BdkpPlatform
+
 
 # 配置平台标识与平台适配器类的映射关系。
 PLATFORM_REGISTRY = {
@@ -310,6 +316,10 @@ PLATFORM_REGISTRY = {
     "milun": MilunPlatform,
     # 注册天济协同平台适配器。
     "tianji": TianjiPlatform,
+    # 注册国药河南流向系统平台适配器。
+    "sinopharm_hn_liux": SinopharmHnLiuxPlatform,
+    # 注册保定康平数据港云商平台适配器。
+    "bdkp": BdkpPlatform,
 }
 
 
