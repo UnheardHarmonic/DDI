@@ -236,6 +236,9 @@ from ddi_framework.platforms.bdkp import BdkpPlatform
 # 导入国药集团山西流向查询平台适配器。
 from ddi_framework.platforms.gysx import GysxPlatform
 
+# 导入国药控股常州流向系统平台适配器。
+from ddi_framework.platforms.sinopharmcz import SinopharmczPlatform
+
 
 
 # 配置平台标识与平台适配器类的映射关系。
@@ -331,6 +334,8 @@ PLATFORM_REGISTRY = {
     "bdkp": BdkpPlatform,
     # 注册国药集团山西流向查询平台适配器。
     "gysx": GysxPlatform,
+    # 注册国药控股常州流向系统平台适配器。
+    "sinopharmcz": SinopharmczPlatform,
 }
 
 
