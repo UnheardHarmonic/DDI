@@ -138,6 +138,7 @@ _LAZY_PLATFORM_EXPORTS = {
     "SinopharmyzPlatform": ("sinopharmyz", "SinopharmyzPlatform"),
     "SinopharmzjPlatform": ("sinopharmzj", "SinopharmzjPlatform"),
     "ZhsckhPlatform": ("zhsckh", "ZhsckhPlatform"),
+    "HxsnyyPlatform": ("hxsnyy", "HxsnyyPlatform"),
 }
 
 # 定义公共服务兼容懒加载映射。
