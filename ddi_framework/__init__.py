@@ -134,6 +134,8 @@ _LAZY_PLATFORM_EXPORTS = {
     "GylfPlatform": ("gylf", "GylfPlatform"),
     "SinopharmGykg511Platform": ("sinopharm_gykg511", "SinopharmGykg511Platform"),
     "GykgwxPlatform": ("gykgwx", "GykgwxPlatform"),
+    "GyxzPlatform": ("gyxz", "GyxzPlatform"),
+    "SinopharmyzPlatform": ("sinopharmyz", "SinopharmyzPlatform"),
 }
 
 # 定义公共服务兼容懒加载映射。

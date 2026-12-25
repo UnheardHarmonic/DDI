@@ -248,6 +248,12 @@ from ddi_framework.platforms.sinopharm_gykg511 import SinopharmGykg511Platform
 # 导入国药控股无锡数据查询系统平台适配器。
 from ddi_framework.platforms.gykgwx import GykgwxPlatform
 
+# 导入国药控股徐州在线流向平台适配器。
+from ddi_framework.platforms.gyxz import GyxzPlatform
+
+# 导入国药控股扬州销售流向查询系统平台适配器。
+from ddi_framework.platforms.sinopharmyz import SinopharmyzPlatform
+
 
 # 配置平台标识与平台适配器类的映射关系。
 PLATFORM_REGISTRY = {
@@ -352,6 +358,12 @@ PLATFORM_REGISTRY = {
 
     # 注册国药控股无锡数据查询系统平台适配器。
     "gykgwx": GykgwxPlatform,
+
+    # 注册国药控股徐州在线流向平台适配器。
+    "gyxz": GyxzPlatform,
+
+    # 注册国药控股扬州销售流向查询系统平台适配器。
+    "sinopharmyz": SinopharmyzPlatform,
 }
 
 
