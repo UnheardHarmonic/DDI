@@ -530,6 +530,15 @@ class PmsmyyPlatform(BasePlatform):
             # 保存页面原始表头供空结果时保持字段契约。
             self.last_headers = table_headers
 
+            # 校验当前页数据行列数与表头一致。
+            mismatched_rows = [row_index for row_index, cells in enumerate(table_rows, start=1) if len(cells) != len(table_headers)]
+
+            # 判断存在行列数不一致的差异行时停止交付。
+            if mismatched_rows:
+
+                # 抛出带差异行序号的异常以阻断字段截断。
+                raise RuntimeError(f"{self.company_name} {data_type} 第 {current_page} 页存在行列数不一致差异行：行序 {mismatched_rows[:10]}（表头 {len(table_headers)} 列）")
+
             # 读取服务端声明的总条数。
             total_count = self.parse_total_count(page_text)
 
