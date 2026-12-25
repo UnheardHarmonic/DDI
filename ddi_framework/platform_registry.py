@@ -263,6 +263,9 @@ from ddi_framework.platforms.zhsckh import ZhsckhPlatform
 # 导入河南华夏神农医药物流有限公司流向平台适配器。
 from ddi_framework.platforms.hxsnyy import HxsnyyPlatform
 
+# 导入河南平煤神马医药供应商门户平台适配器。
+from ddi_framework.platforms.pmsmyy import PmsmyyPlatform
+
 
 # 配置平台标识与平台适配器类的映射关系。
 PLATFORM_REGISTRY = {
@@ -382,6 +385,9 @@ PLATFORM_REGISTRY = {
 
     # 注册河南华夏神农医药物流有限公司流向平台适配器。
     "hxsnyy": HxsnyyPlatform,
+
+    # 注册河南平煤神马医药供应商门户平台适配器。
+    "pmsmyy": PmsmyyPlatform,
 }
 
 
