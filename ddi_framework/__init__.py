@@ -132,6 +132,7 @@ _LAZY_PLATFORM_EXPORTS = {
     "GysxPlatform": ("gysx", "GysxPlatform"),
     "SinopharmczPlatform": ("sinopharmcz", "SinopharmczPlatform"),
     "GylfPlatform": ("gylf", "GylfPlatform"),
+    "SinopharmGykg511Platform": ("sinopharm_gykg511", "SinopharmGykg511Platform"),
     "GykgwxPlatform": ("gykgwx", "GykgwxPlatform"),
 }
 

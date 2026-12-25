@@ -242,6 +242,9 @@ from ddi_framework.platforms.sinopharmcz import SinopharmczPlatform
 # 导入国药集团临汾企业管理系统平台适配器。
 from ddi_framework.platforms.gylf import GylfPlatform
 
+# 导入国药控股数据服务平台适配器。
+from ddi_framework.platforms.sinopharm_gykg511 import SinopharmGykg511Platform
+
 # 导入国药控股无锡数据查询系统平台适配器。
 from ddi_framework.platforms.gykgwx import GykgwxPlatform
 
@@ -343,6 +346,9 @@ PLATFORM_REGISTRY = {
     "sinopharmcz": SinopharmczPlatform,
     # 注册国药集团临汾企业管理系统平台适配器。
     "gylf": GylfPlatform,
+
+    # 注册国药控股数据服务平台适配器。
+    "sinopharm_gykg511": SinopharmGykg511Platform,
 
     # 注册国药控股无锡数据查询系统平台适配器。
     "gykgwx": GykgwxPlatform,
